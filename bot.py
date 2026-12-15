@@ -29,7 +29,7 @@ ALLOWED_USERS = {
     for value in os.getenv("ALLOWED_USERS", "").split(",")
     if value.strip().isdigit()
 }
-URL_RE = re.compile(r"https?://[^\\s<>]+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 ALLOWED_HOSTS = {
     "mediafire.com", "www.mediafire.com",
     "terabox.com", "www.terabox.com",
@@ -64,8 +64,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
     await update.effective_message.reply_text(
-        "¡Hola! Estás autorizado para usar este bot.\\n\\n"
-        "Envíame un enlace público de MediaFire o TeraBox.\\n"
+        "¡Hola! Estás autorizado para usar este bot.\n\n"
+        "Envíame un enlace público de MediaFire o TeraBox.\n"
         "Usa /id para consultar tu ID y /ayuda para ver las instrucciones."
     )
 
@@ -80,8 +80,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if await deny(update):
         return
     await update.effective_message.reply_text(
-        "Envía un enlace público de MediaFire o TeraBox.\\n"
-        f"Tamaño máximo configurado: {MAX_FILE_SIZE_MB} MB.\\n"
+        "Envía un enlace público de MediaFire o TeraBox.\n"
+        f"Tamaño máximo configurado: {MAX_FILE_SIZE_MB} MB.\n"
         "No se admiten enlaces que requieran iniciar sesión ni se eluden "
         "CAPTCHA, contraseñas o restricciones de acceso."
     )
