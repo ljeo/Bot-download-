@@ -33,6 +33,7 @@ URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 ALLOWED_HOSTS = {
     "mediafire.com", "www.mediafire.com",
     "terabox.com", "www.terabox.com",
+    "terabox.app", "www.terabox.app",
     "1024terabox.com", "www.1024terabox.com",
     "teraboxapp.com", "www.teraboxapp.com",
 }
@@ -118,11 +119,14 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if await deny(update):
         return
     message = update.effective_message
-    match = URL_RE.search(message.text or "")
+    raw_text = message.text or ""
+    # Si el usuario envía un enlace con formato Markdown [texto](URL), usa el destino.
+    markdown_match = re.search(r"\[[^\]]*\]\((https?://[^)\s]+)\)", raw_text, re.IGNORECASE)
+    match = markdown_match or URL_RE.search(raw_text)
     if not match:
         await message.reply_text("Envíame un enlace público de MediaFire o TeraBox.")
         return
-    url = match.group(0).rstrip(".,);]")
+    url = (match.group(1) if markdown_match else match.group(0)).strip().rstrip(".,);]")
     platform = platform_for(url)
     if not platform:
         await message.reply_text("Por ahora solo acepto enlaces de MediaFire y TeraBox.")
