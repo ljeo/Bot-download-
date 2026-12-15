@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import logging
 import os
 import re
@@ -7,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
+from aiohttp import web
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
@@ -18,14 +20,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+PORT = int(os.getenv("PORT", "10000"))
 MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "45"))
-DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "300"))
 ALLOWED_USERS = {
     int(value.strip())
     for value in os.getenv("ALLOWED_USERS", "").split(",")
     if value.strip().isdigit()
 }
-URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\\s<>]+", re.IGNORECASE)
 ALLOWED_HOSTS = {
     "mediafire.com", "www.mediafire.com",
     "terabox.com", "www.terabox.com",
@@ -60,8 +64,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
     await update.effective_message.reply_text(
-        "¡Hola! Estás autorizado para usar este bot.\n\n"
-        "Envíame un enlace público de MediaFire o TeraBox.\n"
+        "¡Hola! Estás autorizado para usar este bot.\\n\\n"
+        "Envíame un enlace público de MediaFire o TeraBox.\\n"
         "Usa /id para consultar tu ID y /ayuda para ver las instrucciones."
     )
 
@@ -76,8 +80,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if await deny(update):
         return
     await update.effective_message.reply_text(
-        "Envía un enlace público de MediaFire o TeraBox.\n"
-        f"Tamaño máximo configurado: {MAX_FILE_SIZE_MB} MB.\n"
+        "Envía un enlace público de MediaFire o TeraBox.\\n"
+        f"Tamaño máximo configurado: {MAX_FILE_SIZE_MB} MB.\\n"
         "No se admiten enlaces que requieran iniciar sesión ni se eluden "
         "CAPTCHA, contraseñas o restricciones de acceso."
     )
@@ -132,8 +136,6 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await context.bot.send_chat_action(
                 chat_id=message.chat_id, action=ChatAction.TYPING
             )
-            # yt-dlp also applies a socket timeout; the worker's download timeout
-            # is configured separately in Render for operational monitoring.
             path = await asyncio.to_thread(download_file, url, temp_dir)
             await status.edit_text("Descarga completada. Enviando archivo por Telegram...")
             with path.open("rb") as file_obj:
@@ -153,18 +155,68 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
 
 
-def main() -> None:
+async def health(request: web.Request) -> web.Response:
+    return web.Response(text="Bot descargador activo", status=200)
+
+
+async def telegram_webhook(request: web.Request) -> web.Response:
+    if not hmac.compare_digest(
+        request.headers.get("X-Telegram-Bot-Api-Secret-Token", ""),
+        WEBHOOK_SECRET,
+    ):
+        raise web.HTTPUnauthorized(text="Invalid webhook secret")
+    try:
+        payload = await request.json()
+        update = Update.de_json(payload, request.app["telegram"].bot)
+        await request.app["telegram"].process_update(update)
+    except Exception:
+        logger.exception("No se pudo procesar la actualización de Telegram")
+        raise web.HTTPBadRequest(text="Invalid update")
+    return web.Response(text="ok")
+
+
+async def on_startup(server: web.Application) -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Falta configurar la variable BOT_TOKEN.")
+    if not WEBHOOK_SECRET:
+        raise RuntimeError("Falta configurar WEBHOOK_SECRET en Render.")
     if not ALLOWED_USERS:
         raise RuntimeError("ALLOWED_USERS está vacío. Añade al menos un ID autorizado.")
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("id", show_id))
-    app.add_handler(CommandHandler("ayuda", help_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    if not RENDER_EXTERNAL_URL:
+        raise RuntimeError("Render no proporcionó RENDER_EXTERNAL_URL.")
+
+    telegram_app = Application.builder().token(BOT_TOKEN).build()
+    telegram_app.add_handler(CommandHandler("start", start))
+    telegram_app.add_handler(CommandHandler("id", show_id))
+    telegram_app.add_handler(CommandHandler("ayuda", help_command))
+    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
+
+    await telegram_app.initialize()
+    await telegram_app.start()
+    await telegram_app.bot.set_webhook(
+        url=f"{RENDER_EXTERNAL_URL}/telegram",
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES,
+    )
+    server["telegram"] = telegram_app
+    logger.info("Webhook configurado en %s/telegram", RENDER_EXTERNAL_URL)
+
+
+async def on_cleanup(server: web.Application) -> None:
+    telegram_app = server.get("telegram")
+    if telegram_app:
+        await telegram_app.stop()
+        await telegram_app.shutdown()
+
+
+def create_server() -> web.Application:
+    server = web.Application(client_max_size=1024 * 1024)
+    server.router.add_get("/", health)
+    server.router.add_post("/telegram", telegram_webhook)
+    server.on_startup.append(on_startup)
+    server.on_cleanup.append(on_cleanup)
+    return server
 
 
 if __name__ == "__main__":
-    main()
+    web.run_app(create_server(), host="0.0.0.0", port=PORT)
