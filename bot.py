@@ -193,6 +193,7 @@ async def on_startup(server: web.Application) -> None:
 
     await telegram_app.initialize()
     await telegram_app.start()
+    server["telegram"] = telegram_app
     await telegram_app.bot.set_webhook(
         url=f"{RENDER_EXTERNAL_URL}/telegram",
         secret_token=WEBHOOK_SECRET,
