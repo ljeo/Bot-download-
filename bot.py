@@ -168,7 +168,7 @@ async def telegram_webhook(request: web.Request) -> web.Response:
     try:
         payload = await request.json()
         update = Update.de_json(payload, request.app["telegram"].bot)
-        await request.app["telegram"].process_update(update)
+        request.app["telegram"].update_queue.put_nowait(update)
     except Exception:
         logger.exception("No se pudo procesar la actualización de Telegram")
         raise web.HTTPBadRequest(text="Invalid update")
