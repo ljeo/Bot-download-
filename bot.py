@@ -147,7 +147,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     url_match = URL_RE.search(url)
     if url_match:
         url = url_match.group(0).strip().rstrip(".,);]")
-    url = url.replace(r"\\&", "&").replace("&amp;", "&")
+    url = url.replace(r"\&", "&").replace("&amp;", "&")
 
     platform = platform_for(url)
     if not platform:
