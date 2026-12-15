@@ -1,0 +1,15 @@
+services:
+  - type: worker
+    name: bot-download
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USERS
+        sync: false
+      - key: MAX_FILE_SIZE_MB
+        value: "45"
+      - key: DOWNLOAD_TIMEOUT
+        value: "300"
