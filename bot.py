@@ -1,0 +1,170 @@
+import asyncio
+import logging
+import os
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yt_dlp
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "45"))
+DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "300"))
+ALLOWED_USERS = {
+    int(value.strip())
+    for value in os.getenv("ALLOWED_USERS", "").split(",")
+    if value.strip().isdigit()
+}
+URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+ALLOWED_HOSTS = {
+    "mediafire.com", "www.mediafire.com",
+    "terabox.com", "www.terabox.com",
+    "1024terabox.com", "www.1024terabox.com",
+    "teraboxapp.com", "www.teraboxapp.com",
+}
+
+
+def authorized(user_id: int | None) -> bool:
+    return user_id is not None and user_id in ALLOWED_USERS
+
+
+def platform_for(url: str) -> str | None:
+    host = (urlparse(url).hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        return None
+    return "MediaFire" if "mediafire" in host else "TeraBox"
+
+
+async def deny(update: Update) -> bool:
+    user = update.effective_user
+    if not authorized(user.id if user else None):
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "Este bot es privado. Tu ID no está autorizado."
+            )
+        return True
+    return False
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await deny(update):
+        return
+    await update.effective_message.reply_text(
+        "¡Hola! Estás autorizado para usar este bot.\n\n"
+        "Envíame un enlace público de MediaFire o TeraBox.\n"
+        "Usa /id para consultar tu ID y /ayuda para ver las instrucciones."
+    )
+
+
+async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user:
+        await update.effective_message.reply_text(f"Tu ID de Telegram es: {user.id}")
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await deny(update):
+        return
+    await update.effective_message.reply_text(
+        "Envía un enlace público de MediaFire o TeraBox.\n"
+        f"Tamaño máximo configurado: {MAX_FILE_SIZE_MB} MB.\n"
+        "No se admiten enlaces que requieran iniciar sesión ni se eluden "
+        "CAPTCHA, contraseñas o restricciones de acceso."
+    )
+
+
+def download_file(url: str, folder: str) -> Path:
+    opts = {
+        "outtmpl": str(Path(folder) / "%(title).120B.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 1,
+        "max_filesize": MAX_FILE_SIZE_MB * 1024 * 1024,
+        "overwrites": False,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        requested = info.get("requested_downloads") or []
+        candidate = requested[0].get("filepath") if requested else ydl.prepare_filename(info)
+        path = Path(candidate)
+        if not path.exists():
+            files = [p for p in Path(folder).iterdir() if p.is_file()]
+            if not files:
+                raise RuntimeError("No se encontró el archivo descargado.")
+            path = max(files, key=lambda p: p.stat().st_mtime)
+        if path.stat().st_size > MAX_FILE_SIZE_MB * 1024 * 1024:
+            path.unlink(missing_ok=True)
+            raise RuntimeError(f"El archivo supera el límite de {MAX_FILE_SIZE_MB} MB.")
+        return path
+
+
+async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await deny(update):
+        return
+    message = update.effective_message
+    match = URL_RE.search(message.text or "")
+    if not match:
+        await message.reply_text("Envíame un enlace público de MediaFire o TeraBox.")
+        return
+    url = match.group(0).rstrip(".,);]")
+    platform = platform_for(url)
+    if not platform:
+        await message.reply_text("Por ahora solo acepto enlaces de MediaFire y TeraBox.")
+        return
+
+    status = await message.reply_text(
+        f"Enlace de {platform} recibido. Comprobando si se puede descargar..."
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="bot-download-") as temp_dir:
+            await context.bot.send_chat_action(
+                chat_id=message.chat_id, action=ChatAction.TYPING
+            )
+            # yt-dlp also applies a socket timeout; the worker's download timeout
+            # is configured separately in Render for operational monitoring.
+            path = await asyncio.to_thread(download_file, url, temp_dir)
+            await status.edit_text("Descarga completada. Enviando archivo por Telegram...")
+            with path.open("rb") as file_obj:
+                await context.bot.send_document(
+                    chat_id=message.chat_id,
+                    document=file_obj,
+                    filename=path.name,
+                    read_timeout=120,
+                    write_timeout=120,
+                )
+            await status.delete()
+    except Exception as exc:
+        logger.warning("Download failed for %s: %s", platform, exc)
+        await status.edit_text(
+            "No se pudo descargar este enlace. Puede que la plataforma no lo admita, "
+            "que el enlace requiera acceso o que exceda los límites configurados."
+        )
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("Falta configurar la variable BOT_TOKEN.")
+    if not ALLOWED_USERS:
+        raise RuntimeError("ALLOWED_USERS está vacío. Añade al menos un ID autorizado.")
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("id", show_id))
+    app.add_handler(CommandHandler("ayuda", help_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
