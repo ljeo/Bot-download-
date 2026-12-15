@@ -141,6 +141,14 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not url:
         await message.reply_text("Envíame un enlace público de MediaFire o TeraBox.")
         return
+
+    # Normaliza también las URLs procedentes de entidades Telegram:
+    # algunas pueden contener el Markdown completo en lugar de la URL limpia.
+    url_match = URL_RE.search(url)
+    if url_match:
+        url = url_match.group(0).strip().rstrip(".,);]")
+    url = url.replace(r"\\&", "&").replace("&amp;", "&")
+
     platform = platform_for(url)
     if not platform:
         await message.reply_text("Por ahora solo acepto enlaces de MediaFire y TeraBox.")
