@@ -29,7 +29,7 @@ ALLOWED_USERS = {
     for value in os.getenv("ALLOWED_USERS", "").split(",")
     if value.strip().isdigit()
 }
-URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>\]\)]+", re.IGNORECASE)
 ALLOWED_HOSTS = {
     "mediafire.com", "www.mediafire.com",
     "terabox.com", "www.terabox.com",
