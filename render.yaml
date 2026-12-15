@@ -1,15 +1,17 @@
 services:
-  - type: worker
+  - type: web
     name: bot-download
     runtime: python
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
+    healthCheckPath: /
     envVars:
       - key: BOT_TOKEN
+        sync: false
+      - key: WEBHOOK_SECRET
         sync: false
       - key: ALLOWED_USERS
         sync: false
       - key: MAX_FILE_SIZE_MB
         value: "45"
-      - key: DOWNLOAD_TIMEOUT
-        value: "300"
