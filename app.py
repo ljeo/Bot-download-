@@ -83,14 +83,19 @@ class MediaFireParser(HTMLParser):
                 self.href = values.get("href")
 
 
+def is_mediafire_host(host):
+    host = (host or "").lower().rstrip(".")
+    return host == "mediafire.com" or host.endswith(".mediafire.com")
+
+
 def mediafire_direct_url(url):
     parsed = validate_public_url(url)
-    if parsed.hostname.lower() not in {"mediafire.com", "www.mediafire.com"}:
+    if not is_mediafire_host(parsed.hostname):
         raise RuntimeError("El enlace no pertenece a MediaFire.")
     response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=45)
     response.raise_for_status()
     final = urlparse(response.url)
-    if not (final.hostname or "").lower().endswith("mediafire.com"):
+    if not is_mediafire_host(final.hostname):
         raise RuntimeError("MediaFire redirigió a un dominio inesperado.")
     parser = MediaFireParser()
     parser.feed(response.text)
@@ -155,9 +160,14 @@ def download_url(url, folder):
     host = (urlparse(url).hostname or "").lower()
     fallback = "download.bin"
 
-    if host == "mediafire.com" or host.endswith(".mediafire.com"):
+    if host in {"mediafire.com", "www.mediafire.com"}:
+        # Page-style links must be resolved to the download button.
         url = mediafire_direct_url(url)
         fallback = "mediafire_download.bin"
+    elif is_mediafire_host(host):
+        # Direct CDN links such as download1530.mediafire.com are already
+        # download URLs; do not parse them as MediaFire HTML pages.
+        fallback = Path(urlparse(url).path).name or "mediafire_download.bin"
     elif host in {"drive.google.com", "docs.google.com"}:
         url = google_drive_url(url)
         fallback = "google_drive_download.bin"
