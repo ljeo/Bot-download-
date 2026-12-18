@@ -15,5 +15,7 @@ services:
         sync: false
       - key: ALLOWED_USERS
         sync: false
+      - key: OWNER_ID
+        sync: false
       - key: MAX_FILE_SIZE_MB
         value: "4096"
