@@ -34,12 +34,16 @@ PORT = int(os.getenv("PORT", "10000"))
 MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "4096"))
 MAX_DOWNLOAD_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_TELEGRAM_VIDEO_BYTES = 2 * 1024 * 1024 * 1024
-OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")
-WELCOME_CONFIG_FILE = Path(os.getenv("WELCOME_CONFIG_FILE", "welcome.json"))
-ALLOWED_USERS = {
+AUTHORIZED_USER_IDS = [
     int(x.strip()) for x in os.getenv("ALLOWED_USERS", "").split(",")
     if x.strip().isdigit()
-}
+]
+ALLOWED_USERS = set(AUTHORIZED_USER_IDS)
+# If OWNER_ID is not set, the first ID in ALLOWED_USERS is the owner.
+OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0") or (
+    AUTHORIZED_USER_IDS[0] if AUTHORIZED_USER_IDS else 0
+)
+WELCOME_CONFIG_FILE = Path(os.getenv("WELCOME_CONFIG_FILE", "welcome.json"))
 VIDEO_EXTENSIONS = {
     ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpeg",
     ".mpg", ".3gp", ".ts", ".m2ts", ".wmv", ".flv",
@@ -54,7 +58,7 @@ def is_authorized(user_id):
 def is_owner(user_id):
     if user_id is None:
         return False
-    return user_id == OWNER_ID if OWNER_ID else user_id in ALLOWED_USERS
+    return user_id == OWNER_ID
 
 
 def load_welcome_config():
