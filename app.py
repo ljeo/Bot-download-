@@ -181,8 +181,8 @@ def download_url(url, folder):
                 field = soup.find("input", {"name": "confirm"})
                 token = field.get("value") if field else None
             if token:
-                response.close()
                 confirm_url = response.url + ("&" if "?" in response.url else "?") + f"confirm={token}"
+                response.close()
                 with requests.get(
                     confirm_url, headers={"User-Agent": USER_AGENT}, stream=True,
                     allow_redirects=True, timeout=(30, 90),
@@ -231,7 +231,7 @@ async def link_handler(client, message):
     if await deny(message):
         return
     text = message.text or ""
-    match = re.search(r"https?://[^\s<>]+", text, re.IGNORECASE)
+    match = re.search(r"https?://[^\\s<>]+", text, re.IGNORECASE)
     if not match:
         await message.reply_text("Envíame un enlace válido.")
         return
@@ -281,9 +281,16 @@ async def run():
         workers=4,
     )
     bot.add_handler(MessageHandler(start_handler, filters.private & filters.command("start")))
-    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(id_handler, filters.private & filters.command("id")))
-    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(help_handler, filters.private & filters.command(["help", "ayuda"])))
-    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(link_handler, filters.private & filters.text & ~filters.command))
+    bot.add_handler(MessageHandler(id_handler, filters.private & filters.command("id")))
+    bot.add_handler(MessageHandler(help_handler, filters.private & filters.command(["help", "ayuda"])))
+    # Pyrogram's filters.command is a factory and requires a command list.
+    # Exclude known bot commands so only ordinary text reaches the link handler.
+    bot.add_handler(
+        MessageHandler(
+            link_handler,
+            filters.private & filters.text & ~filters.command(["start", "id", "help", "ayuda"]),
+        )
+    )
 
     web_app = web.Application()
     web_app.router.add_get("/", health)
