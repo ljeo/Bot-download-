@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import mimetypes
 import os
 import re
 import socket
@@ -16,6 +15,7 @@ from aiohttp import web
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction
 from pyrogram.errors import RPCError
+from pyrogram.handlers import MessageHandler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -232,12 +232,6 @@ async def link_handler(client, message):
     url = match.group(0).rstrip(".,);]")
     status = await message.reply_text("Enlace recibido. Preparando la descarga…")
     try:
-        async with asyncio.timeout(60 * 60):
-            async with client:
-                pass
-    except Exception:
-        pass
-    try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
             path = await asyncio.to_thread(download_url, url, folder)
@@ -280,7 +274,7 @@ async def run():
         bot_token=BOT_TOKEN,
         workers=4,
     )
-    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(start_handler, filters.private & filters.command("start")))
+    bot.add_handler(MessageHandler(start_handler, filters.private & filters.command("start")))
     bot.add_handler(__import__("pyrogram").handlers.MessageHandler(id_handler, filters.private & filters.command("id")))
     bot.add_handler(__import__("pyrogram").handlers.MessageHandler(help_handler, filters.private & filters.command(["help", "ayuda"])))
     bot.add_handler(__import__("pyrogram").handlers.MessageHandler(link_handler, filters.private & filters.text & ~filters.command))
