@@ -1,0 +1,304 @@
+import asyncio
+import logging
+import mimetypes
+import os
+import re
+import socket
+import tempfile
+from email.message import Message
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from ipaddress import ip_address
+
+import requests
+from aiohttp import web
+from pyrogram import Client, filters
+from pyrogram.enums import ChatAction
+from pyrogram.errors import RPCError
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("bot-download")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+API_ID = int(os.getenv("API_ID", "0"))
+API_HASH = os.getenv("API_HASH", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
+MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "4096"))
+MAX_DOWNLOAD_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
+MAX_TELEGRAM_VIDEO_BYTES = 2 * 1024 * 1024 * 1024
+ALLOWED_USERS = {
+    int(x.strip()) for x in os.getenv("ALLOWED_USERS", "").split(",")
+    if x.strip().isdigit()
+}
+VIDEO_EXTENSIONS = {
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpeg",
+    ".mpg", ".3gp", ".ts", ".m2ts", ".wmv", ".flv",
+}
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
+
+
+def is_authorized(user_id):
+    return user_id is not None and user_id in ALLOWED_USERS
+
+
+def safe_name(name):
+    name = Path(unquote(name or "")).name
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    return (name[:180] or "download.bin")
+
+
+def validate_public_url(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RuntimeError("Solo se permiten enlaces HTTP o HTTPS.")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+        raise RuntimeError("El enlace apunta a un destino local no permitido.")
+    try:
+        addresses = {ip_address(item[4][0]) for item in socket.getaddrinfo(host, None)}
+    except socket.gaierror as exc:
+        raise RuntimeError("No se pudo resolver el servidor del enlace.") from exc
+    if not addresses or any(
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+        for ip in addresses
+    ):
+        raise RuntimeError("El enlace apunta a una dirección de red no pública.")
+    return parsed
+
+
+class MediaFireParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.href = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            values = dict(attrs)
+            if values.get("id") == "downloadButton":
+                self.href = values.get("href")
+
+
+def mediafire_direct_url(url):
+    parsed = validate_public_url(url)
+    if parsed.hostname.lower() not in {"mediafire.com", "www.mediafire.com"}:
+        raise RuntimeError("El enlace no pertenece a MediaFire.")
+    response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=45)
+    response.raise_for_status()
+    final = urlparse(response.url)
+    if not (final.hostname or "").lower().endswith("mediafire.com"):
+        raise RuntimeError("MediaFire redirigió a un dominio inesperado.")
+    parser = MediaFireParser()
+    parser.feed(response.text)
+    if not parser.href:
+        raise RuntimeError("No se encontró el botón de descarga de MediaFire.")
+    direct = urljoin(response.url, parser.href)
+    validate_public_url(direct)
+    return direct
+
+
+def google_drive_url(url):
+    parsed = urlparse(url)
+    file_id = None
+    match = re.search(r"/file/d/([\w-]+)", parsed.path)
+    if match:
+        file_id = match.group(1)
+    if not file_id:
+        file_id = parse_qs(parsed.query).get("id", [None])[0]
+    if not file_id:
+        raise RuntimeError("No se pudo identificar el archivo de Google Drive.")
+    return f"https://drive.google.com/uc?export=download&id={file_id}"
+
+
+def filename_from_response(response, fallback):
+    header = Message()
+    header["content-disposition"] = response.headers.get("Content-Disposition", "")
+    return safe_name(header.get_filename() or Path(urlparse(response.url).path).name or fallback)
+
+
+def stream_to_file(response, folder, fallback):
+    content_type = response.headers.get("Content-Type", "").lower()
+    if "text/html" in content_type:
+        raise RuntimeError("El servicio devolvió una página web en vez del archivo. Puede requerir permisos.")
+    length = response.headers.get("Content-Length")
+    if length and length.isdigit() and int(length) > MAX_DOWNLOAD_BYTES:
+        raise RuntimeError(f"El archivo supera el límite de {MAX_FILE_SIZE_MB} MB.")
+    target = Path(folder) / filename_from_response(response, fallback)
+    total = 0
+    with target.open("wb") as output:
+        for chunk in response.iter_content(chunk_size=1024 * 1024):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                output.close()
+                target.unlink(missing_ok=True)
+                raise RuntimeError(f"El archivo supera el límite de {MAX_FILE_SIZE_MB} MB.")
+            output.write(chunk)
+    if total == 0:
+        target.unlink(missing_ok=True)
+        raise RuntimeError("El servidor devolvió un archivo vacío.")
+    return target
+
+
+def download_url(url, folder):
+    validate_public_url(url)
+    host = (urlparse(url).hostname or "").lower()
+    fallback = "download.bin"
+
+    if host == "mediafire.com" or host.endswith(".mediafire.com"):
+        url = mediafire_direct_url(url)
+        fallback = "mediafire_download.bin"
+    elif host in {"drive.google.com", "docs.google.com"}:
+        url = google_drive_url(url)
+        fallback = "google_drive_download.bin"
+
+    validate_public_url(url)
+    with requests.get(
+        url, headers={"User-Agent": USER_AGENT}, stream=True,
+        allow_redirects=True, timeout=(30, 90),
+    ) as response:
+        response.raise_for_status()
+        validate_public_url(response.url)
+        # Google Drive can return a confirmation page for larger files.
+        if "text/html" in response.headers.get("Content-Type", "").lower() and "drive.google.com" in response.url:
+            token = next(
+                (value for key, value in response.cookies.items() if key.startswith("download_warning")),
+                None,
+            )
+            if not token:
+                from bs4 import BeautifulSoup
+                soup = BeautifulSoup(response.text, "html.parser")
+                field = soup.find("input", {"name": "confirm"})
+                token = field.get("value") if field else None
+            if token:
+                response.close()
+                confirm_url = response.url + ("&" if "?" in response.url else "?") + f"confirm={token}"
+                with requests.get(
+                    confirm_url, headers={"User-Agent": USER_AGENT}, stream=True,
+                    allow_redirects=True, timeout=(30, 90),
+                ) as confirmed:
+                    confirmed.raise_for_status()
+                    validate_public_url(confirmed.url)
+                    return stream_to_file(confirmed, folder, fallback)
+        return stream_to_file(response, folder, fallback)
+
+
+async def deny(message):
+    user = message.from_user
+    if not is_authorized(user.id if user else None):
+        await message.reply_text("Este bot es privado. Tu ID no está autorizado.")
+        return True
+    return False
+
+
+async def start_handler(client, message):
+    if await deny(message):
+        return
+    await message.reply_text(
+        "¡Hola! Envíame un enlace público de MediaFire, Google Drive o descarga directa.\n\n"
+        f"Límite de descarga: {MAX_FILE_SIZE_MB} MB.\n"
+        "Los vídeos compatibles se envían como vídeo."
+    )
+
+
+async def id_handler(client, message):
+    if message.from_user:
+        await message.reply_text(f"Tu ID de Telegram es: {message.from_user.id}")
+
+
+async def help_handler(client, message):
+    if await deny(message):
+        return
+    await message.reply_text(
+        "Servicios: MediaFire, Google Drive y enlaces directos HTTP/HTTPS.\n"
+        f"Límite de descarga: {MAX_FILE_SIZE_MB} MB (4 GB por defecto).\n"
+        "Los vídeos se envían con send_video; otros tipos de archivo se envían como documento.\n"
+        "El enlace debe ser público y no requerir inicio de sesión, contraseña ni CAPTCHA."
+    )
+
+
+async def link_handler(client, message):
+    if await deny(message):
+        return
+    text = message.text or ""
+    match = re.search(r"https?://[^\s<>]+", text, re.IGNORECASE)
+    if not match:
+        await message.reply_text("Envíame un enlace válido.")
+        return
+    url = match.group(0).rstrip(".,);]")
+    status = await message.reply_text("Enlace recibido. Preparando la descarga…")
+    try:
+        async with asyncio.timeout(60 * 60):
+            async with client:
+                pass
+    except Exception:
+        pass
+    try:
+        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
+            path = await asyncio.to_thread(download_url, url, folder)
+            size = path.stat().st_size
+            await status.edit_text(f"Descarga completada: {path.name} ({size / 1024 / 1024:.1f} MB). Enviando…")
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
+                if size > MAX_TELEGRAM_VIDEO_BYTES:
+                    raise RuntimeError("El vídeo supera el límite de subida de Telegram (aprox. 2 GB por archivo).")
+                await client.send_video(
+                    message.chat.id, str(path), caption=message.caption or None,
+                    supports_streaming=True,
+                )
+            else:
+                await client.send_document(
+                    message.chat.id, str(path), caption=message.caption or None,
+                )
+        await status.delete()
+    except Exception as exc:
+        log.exception("Falló la descarga o el envío")
+        detail = str(exc)
+        if isinstance(exc, RPCError):
+            detail = "Telegram rechazó el archivo o no pudo completar la subida."
+        await status.edit_text(f"No se pudo completar la operación: {detail[:700]}")
+
+
+async def health(request):
+    return web.Response(text="Bot Download Pyrogram activo")
+
+
+async def run():
+    if not BOT_TOKEN or not API_ID or not API_HASH:
+        raise RuntimeError("Configura BOT_TOKEN, API_ID y API_HASH en las variables de entorno.")
+    if not ALLOWED_USERS:
+        raise RuntimeError("ALLOWED_USERS está vacío. Añade al menos un ID autorizado.")
+
+    bot = Client(
+        "bot-download-session",
+        api_id=API_ID,
+        api_hash=API_HASH,
+        bot_token=BOT_TOKEN,
+        workers=4,
+    )
+    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(start_handler, filters.private & filters.command("start")))
+    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(id_handler, filters.private & filters.command("id")))
+    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(help_handler, filters.private & filters.command(["help", "ayuda"])))
+    bot.add_handler(__import__("pyrogram").handlers.MessageHandler(link_handler, filters.private & filters.text & ~filters.command))
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await bot.start()
+    await site.start()
+    log.info("Bot Pyrogram iniciado; comprobación web en el puerto %s", PORT)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        await bot.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
