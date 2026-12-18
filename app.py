@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import mimetypes
 import os
 import re
 import socket
@@ -126,7 +127,12 @@ def stream_to_file(response, folder, fallback):
     length = response.headers.get("Content-Length")
     if length and length.isdigit() and int(length) > MAX_DOWNLOAD_BYTES:
         raise RuntimeError(f"El archivo supera el límite de {MAX_FILE_SIZE_MB} MB.")
-    target = Path(folder) / filename_from_response(response, fallback)
+    target_name = filename_from_response(response, fallback)
+    if not Path(target_name).suffix:
+        guessed = mimetypes.guess_extension(content_type.split(";", 1)[0].strip())
+        if guessed:
+            target_name += guessed
+    target = Path(folder) / target_name
     total = 0
     with target.open("wb") as output:
         for chunk in response.iter_content(chunk_size=1024 * 1024):
