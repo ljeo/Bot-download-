@@ -25,7 +25,6 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "4096"))
 TELEGRAM_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-TELEGRAM_PART_BYTES = 49 * 1024 * 1024
 ALLOWED_USERS = {
     int(value.strip())
     for value in os.getenv("ALLOWED_USERS", "").split(",")
