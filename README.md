@@ -21,14 +21,14 @@ Configura en Render:
 - `API_ID`: API ID de Telegram obtenido en https://my.telegram.org.
 - `API_HASH`: API hash de Telegram obtenido en https://my.telegram.org.
 - `ALLOWED_USERS`: IDs autorizados separados por comas para usar descargas.
-- `OWNER_ID`: ID numérico del propietario; sólo este usuario puede cambiar la bienvenida. Si se omite, se usa la lista `ALLOWED_USERS` como compatibilidad.
+- El primer ID de `ALLOWED_USERS` se reconoce automáticamente como propietario para configurar la bienvenida; no necesitas agregar otra variable. Si quieres elegir otro propietario, puedes definir opcionalmente `OWNER_ID`.
 - `MAX_FILE_SIZE_MB`: límite de descarga en MB (por defecto 4096).
 
 Render proporciona `PORT` automáticamente.
 
 ## Despliegue en Render
 
-El servicio ejecuta `python app.py` y mantiene una ruta HTTP `/` para la comprobación de salud. Añade las variables anteriores en el panel de Render. Ya no se utiliza webhook ni `WEBHOOK_SECRET`: Pyrogram se conecta a Telegram mediante su sesión de bot.
+El servicio ejecuta `python app.py` y mantiene una ruta HTTP `/` para la comprobación de salud. Añade las variables anteriores en el panel de Render. `OWNER_ID` es opcional; por defecto se usa el primer ID de `ALLOWED_USERS`. Ya no se utiliza webhook ni `WEBHOOK_SECRET`: Pyrogram se conecta a Telegram mediante su sesión de bot.
 
 ## Límites importantes
 
