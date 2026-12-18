@@ -1,38 +1,40 @@
-# Bot Download
+# Bot Download (Pyrogram)
 
-Bot privado de Telegram para descargar enlaces públicos de MediaFire y TeraBox. Solo procesa usuarios incluidos en ALLOWED_USERS.
+Bot privado de Telegram basado en **Pyrogram** y en el flujo de descarga de Pyro.DL. Acepta enlaces públicos de MediaFire, Google Drive y descargas directas HTTP/HTTPS.
 
 ## Funciones
 
-- MediaFire: primero intenta resolver el enlace con yt-dlp y, si falla, usa un descargador alternativo que obtiene el enlace desde el botón oficial de descarga.
-- TeraBox: utiliza yt-dlp cuando el enlace es compatible.
-- Límite de descarga predeterminado: 4096 MB (4 GiB). Se puede cambiar con MAX_FILE_SIZE_MB.
-- Los archivos de hasta 50 MB se envían como **vídeo** mediante send_video, con reproducción en streaming habilitada. Los vídeos mayores se descargan si no superan el límite configurado, pero el Bot API alojado de Telegram no permite enviarlos como un único vídeo.
+- **MediaFire:** localiza el botón oficial de descarga y obtiene el enlace directo.
+- **Google Drive:** admite enlaces públicos a archivos individuales (no carpetas) y gestiona la confirmación de descarga cuando Google la solicita.
+- **Enlaces directos:** descarga archivos accesibles mediante HTTP o HTTPS.
+- **Límite de descarga:** 4096 MB (4 GiB) por defecto; configurable con `MAX_FILE_SIZE_MB`.
+- **Entrega:** los archivos de vídeo reconocidos se envían mediante `send_video`; los demás tipos se envían como documento.
+- **Privacidad:** solo los IDs incluidos en `ALLOWED_USERS` pueden utilizar las descargas.
 
 ## Variables de entorno
 
-- BOT_TOKEN: token del bot de Telegram.
-- WEBHOOK_SECRET: secreto aleatorio para validar las llamadas del webhook de Telegram.
-- ALLOWED_USERS: IDs autorizados separados por comas.
-- MAX_FILE_SIZE_MB: tamaño máximo de descarga en MB (por defecto 4096).
+Configura en Render:
 
-Render proporciona automáticamente RENDER_EXTERNAL_URL y PORT.
+- `BOT_TOKEN`: token creado con BotFather.
+- `API_ID`: API ID de Telegram obtenido en https://my.telegram.org.
+- `API_HASH`: API hash de Telegram obtenido en https://my.telegram.org.
+- `ALLOWED_USERS`: IDs autorizados separados por comas.
+- `MAX_FILE_SIZE_MB`: límite de descarga en MB (por defecto 4096).
 
-## Render
+Render proporciona `PORT` automáticamente.
 
-Conecta este repositorio como Web Service. El archivo render.yaml configura el servicio, la comprobación de salud y los comandos de instalación e inicio.
+## Despliegue en Render
 
-El bot usa un webhook HTTPS de Telegram. Después del primer despliegue, la aplicación registra automáticamente la URL pública de Render en Telegram. No configures un webhook manualmente ni ejecutes otra instancia del mismo bot con polling.
+El servicio ejecuta `python app.py` y mantiene una ruta HTTP `/` para la comprobación de salud. Añade las variables anteriores en el panel de Render. Ya no se utiliza webhook ni `WEBHOOK_SECRET`: Pyrogram se conecta a Telegram mediante su sesión de bot.
 
-En Render, añade BOT_TOKEN, WEBHOOK_SECRET y ALLOWED_USERS como variables privadas. Para WEBHOOK_SECRET, genera una cadena larga aleatoria; no uses el token del bot como secreto.
+## Límites importantes
 
-## Importante sobre archivos grandes
+El límite de 4 GiB se aplica a la **descarga**, no garantiza que Render tenga suficiente disco temporal, tiempo de ejecución o ancho de banda. El plan gratuito de Render puede no ser adecuado para archivos grandes y puede suspender servicios inactivos.
 
-El Bot API alojado por Telegram permite actualmente subir documentos de hasta 50 MB por archivo. Por eso el bot divide las descargas mayores en partes numeradas de 49 MiB. Después de descargarlas todas, se pueden unir en orden:
+Los vídeos de más de aproximadamente 2 GB no se pueden enviar como un único vídeo mediante este flujo. Para archivos grandes hace falta un servidor con almacenamiento y recursos suficientes, además de respetar los límites de subida de Telegram. El código no convierte otros tipos de archivo en vídeos ni divide los vídeos en documentos.
 
-- Windows: copy /b nombre.part001+nombre.part002+... archivo_final
-- Linux/macOS: cat nombre.part* > archivo_final
+Los enlaces deben ser públicos. No se eluden contraseñas, CAPTCHA, inicios de sesión ni restricciones de acceso. La compatibilidad puede variar si los proveedores cambian sus páginas.
 
-El límite de 4 GiB es el límite configurado en el programa, no una garantía de que cualquier instancia de alojamiento pueda almacenar temporalmente un archivo de ese tamaño. El plan gratuito de Render tiene recursos y almacenamiento temporal limitados; para archivos cercanos a 4 GiB se necesita un servicio con suficiente disco temporal, memoria y tiempo de ejecución. Los archivos temporales se eliminan al terminar cada operación o cuando falla.
+## Relación con Pyro.DL
 
-El bot no inicia sesión en cuentas de terceros ni evita contraseñas, CAPTCHA, paywalls o controles de acceso. La compatibilidad depende de los extractores y de los cambios que hagan MediaFire o TeraBox en sus páginas.
+Este proyecto toma como referencia el flujo de Pyro.DL 1.0, desarrollado por Jean Diaz. Pyro.DL se distribuye bajo licencia MIT; se conserva el aviso de licencia original en `LICENSE-PYRO-DL`. La integración actualiza y reorganiza el mecanismo para el despliegue de este bot.
