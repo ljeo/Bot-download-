@@ -4,3 +4,4 @@ requests>=2.31,<3
 beautifulsoup4>=4.12,<5
 aiohttp>=3.9,<4
 rarfile>=4.2,<6
+yt-dlp[default]>=2025.1.15
