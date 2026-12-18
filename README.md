@@ -1,28 +1,38 @@
 # Bot Download
 
-Bot privado de Telegram para procesar enlaces públicos de MediaFire y TeraBox cuando sean compatibles con yt-dlp. Solo procesa usuarios incluidos en `ALLOWED_USERS`.
+Bot privado de Telegram para descargar enlaces públicos de MediaFire y TeraBox. Solo procesa usuarios incluidos en ALLOWED_USERS.
+
+## Funciones
+
+- MediaFire: primero intenta resolver el enlace con yt-dlp y, si falla, usa un descargador alternativo que obtiene el enlace desde el botón oficial de descarga.
+- TeraBox: utiliza yt-dlp cuando el enlace es compatible.
+- Límite de descarga predeterminado: 4096 MB (4 GiB). Se puede cambiar con MAX_FILE_SIZE_MB.
+- Los archivos de hasta 50 MB se envían como un documento. Los archivos mayores se dividen en partes de 49 MiB para ajustarse al límite actual de subida de Telegram. El usuario debe descargar todas las partes y unirlas en orden.
 
 ## Variables de entorno
 
-- `BOT_TOKEN`: token del bot de Telegram.
-- `WEBHOOK_SECRET`: secreto aleatorio para validar las llamadas del webhook de Telegram (solo letras, números, guion y guion bajo).
-- `ALLOWED_USERS`: IDs autorizados separados por comas.
-- `MAX_FILE_SIZE_MB`: tamaño máximo (por defecto 45 MB).
+- BOT_TOKEN: token del bot de Telegram.
+- WEBHOOK_SECRET: secreto aleatorio para validar las llamadas del webhook de Telegram.
+- ALLOWED_USERS: IDs autorizados separados por comas.
+- MAX_FILE_SIZE_MB: tamaño máximo de descarga en MB (por defecto 4096).
 
-Render proporciona automáticamente `RENDER_EXTERNAL_URL` y `PORT`.
+Render proporciona automáticamente RENDER_EXTERNAL_URL y PORT.
 
-## Render (Web Service gratuito)
+## Render
 
-Conecta este repositorio como **Web Service**. El archivo `render.yaml` configura el servicio gratuito, la comprobación de salud y los comandos de instalación e inicio.
+Conecta este repositorio como Web Service. El archivo render.yaml configura el servicio, la comprobación de salud y los comandos de instalación e inicio.
 
 El bot usa un webhook HTTPS de Telegram. Después del primer despliegue, la aplicación registra automáticamente la URL pública de Render en Telegram. No configures un webhook manualmente ni ejecutes otra instancia del mismo bot con polling.
 
-En Render, añade `BOT_TOKEN`, `WEBHOOK_SECRET` y `ALLOWED_USERS` como variables privadas. Para `WEBHOOK_SECRET`, genera una cadena larga aleatoria de letras y números (por ejemplo, 32 caracteres); no uses el token del bot como secreto.
+En Render, añade BOT_TOKEN, WEBHOOK_SECRET y ALLOWED_USERS como variables privadas. Para WEBHOOK_SECRET, genera una cadena larga aleatoria; no uses el token del bot como secreto.
 
-## Límites y compatibilidad
+## Importante sobre archivos grandes
 
-Los servicios gratuitos de Render pueden entrar en reposo cuando no reciben tráfico. La primera petición después del reposo puede tardar en despertar, y Telegram puede reintentar la entrega del webhook. UptimeRobot puede comprobar la ruta raíz, pero no garantiza disponibilidad continua ni elimina los límites del plan gratuito.
+El Bot API alojado por Telegram permite actualmente subir documentos de hasta 50 MB por archivo. Por eso el bot divide las descargas mayores en partes numeradas de 49 MiB. Después de descargarlas todas, se pueden unir en orden:
 
-Los archivos se guardan temporalmente y se eliminan al terminar cada operación. La compatibilidad de cada enlace depende de los extractores disponibles y de las condiciones de la plataforma. El bot no inicia sesión en cuentas de terceros ni evita contraseñas, CAPTCHA, paywalls o controles de acceso.
+- Windows: copy /b nombre.part001+nombre.part002+... archivo_final
+- Linux/macOS: cat nombre.part* > archivo_final
 
-MediaFire y TeraBox pueden cambiar sus páginas y mecanismos de descarga. La primera versión utiliza yt-dlp sin cookies ni credenciales; por tanto, algunos enlaces, especialmente de TeraBox, podrían no ser compatibles y requerirán una integración oficial o autorizada.
+El límite de 4 GiB es el límite configurado en el programa, no una garantía de que cualquier instancia de alojamiento pueda almacenar temporalmente un archivo de ese tamaño. El plan gratuito de Render tiene recursos y almacenamiento temporal limitados; para archivos cercanos a 4 GiB se necesita un servicio con suficiente disco temporal, memoria y tiempo de ejecución. Los archivos temporales se eliminan al terminar cada operación o cuando falla.
+
+El bot no inicia sesión en cuentas de terceros ni evita contraseñas, CAPTCHA, paywalls o controles de acceso. La compatibilidad depende de los extractores y de los cambios que hagan MediaFire o TeraBox en sus páginas.
