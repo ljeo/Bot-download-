@@ -1,6 +1,5 @@
 import asyncio
 import hmac
-import io
 import logging
 import os
 import re
@@ -210,50 +209,25 @@ def download_file(url: str, folder: str) -> Path:
         return mediafire_download(url, folder)
 
 
-async def send_download_in_parts(message, context, path: Path) -> None:
+async def send_download_as_video(message, context, path: Path) -> None:
     size = path.stat().st_size
-    if size <= TELEGRAM_MAX_UPLOAD_BYTES:
-        with path.open("rb") as file_obj:
-            await context.bot.send_document(
-                chat_id=message.chat_id,
-                document=file_obj,
-                filename=path.name,
-                read_timeout=600,
-                write_timeout=600,
-                connect_timeout=30,
-                pool_timeout=30,
-            )
-        return
+    if size > TELEGRAM_MAX_UPLOAD_BYTES:
+        raise RuntimeError(
+            f"El archivo pesa {size / (1024 * 1024):.1f} MB y supera el límite "
+            "de 50 MB por vídeo del Bot API alojado de Telegram."
+        )
 
-    part_count = (size + TELEGRAM_PART_BYTES - 1) // TELEGRAM_PART_BYTES
-    await message.reply_text(
-        f"El archivo pesa {size / (1024 ** 3):.2f} GiB. Telegram limita cada documento "
-        f"a 50 MB; lo enviaré dividido en {part_count} partes. Descarga todas las partes."
-    )
-    with path.open("rb") as source:
-        for index in range(1, part_count + 1):
-            chunk = source.read(TELEGRAM_PART_BYTES)
-            if not chunk:
-                break
-            part_file = io.BytesIO(chunk)
-            part_file.name = f"{path.name}.part{index:03d}"
-            await context.bot.send_document(
-                chat_id=message.chat_id,
-                document=part_file,
-                filename=part_file.name,
-                caption=f"Parte {index}/{part_count}",
-                read_timeout=600,
-                write_timeout=600,
-                connect_timeout=30,
-                pool_timeout=30,
-            )
-            await asyncio.sleep(1.1)
-
-    await message.reply_text(
-        "Para reconstruir el archivo, coloca todas las partes en la misma carpeta y únelas en orden.\n"
-        "Windows: copy /b nombre.part001+nombre.part002+... archivo_final\n"
-        "Linux/macOS: cat nombre.part* > archivo_final"
-    )
+    with path.open("rb") as video_file:
+        await context.bot.send_video(
+            chat_id=message.chat_id,
+            video=video_file,
+            filename=path.name,
+            supports_streaming=True,
+            read_timeout=600,
+            write_timeout=600,
+            connect_timeout=30,
+            pool_timeout=30,
+        )
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -298,15 +272,24 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
             path = await asyncio.to_thread(download_file, url, temp_dir)
             await status.edit_text("Descarga completada. Preparando el envío por Telegram...")
-            await send_download_in_parts(message, context, path)
+            await send_download_as_video(message, context, path)
             await status.delete()
     except Exception as exc:
         logger.warning("Download/send failed for %s: %s", platform, exc)
-        await status.edit_text(
-            "No se pudo completar la descarga o el envío. Puede que el enlace requiera acceso, "
-            "la plataforma haya cambiado o el servidor no tenga espacio suficiente. "
-            "Revisa también el límite configurado y el espacio disponible en Render."
-        )
+        error_text = str(exc)
+        if "supera el límite de 50 MB por vídeo" in error_text:
+            await status.edit_text(
+                "La descarga terminó, pero el vídeo supera los 50 MB permitidos por Telegram "
+                "para enviarlo como vídeo mediante el Bot API alojado. El límite de descarga "
+                "del bot sigue siendo 4 GB; para enviar vídeos mayores hace falta un servidor "
+                "local de Bot API o un método de entrega distinto."
+            )
+        else:
+            await status.edit_text(
+                "No se pudo completar la descarga o el envío. Puede que el enlace requiera acceso, "
+                "la plataforma haya cambiado o el servidor no tenga espacio suficiente. "
+                "Revisa también el límite configurado y el espacio disponible en Render."
+            )
 
 
 async def health(request: web.Request) -> web.Response:
