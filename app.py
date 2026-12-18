@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import mimetypes
 import os
@@ -33,6 +34,8 @@ PORT = int(os.getenv("PORT", "10000"))
 MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "4096"))
 MAX_DOWNLOAD_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_TELEGRAM_VIDEO_BYTES = 2 * 1024 * 1024 * 1024
+OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")
+WELCOME_CONFIG_FILE = Path(os.getenv("WELCOME_CONFIG_FILE", "welcome.json"))
 ALLOWED_USERS = {
     int(x.strip()) for x in os.getenv("ALLOWED_USERS", "").split(",")
     if x.strip().isdigit()
@@ -46,6 +49,29 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safa
 
 def is_authorized(user_id):
     return user_id is not None and user_id in ALLOWED_USERS
+
+
+def is_owner(user_id):
+    if user_id is None:
+        return False
+    return user_id == OWNER_ID if OWNER_ID else user_id in ALLOWED_USERS
+
+
+def load_welcome_config():
+    try:
+        with WELCOME_CONFIG_FILE.open("r", encoding="utf-8") as source:
+            data = json.load(source)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_welcome_config(data):
+    WELCOME_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = WELCOME_CONFIG_FILE.with_suffix(WELCOME_CONFIG_FILE.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as target:
+        json.dump(data, target, ensure_ascii=False)
+    temporary.replace(WELCOME_CONFIG_FILE)
 
 
 def safe_name(name):
@@ -155,6 +181,68 @@ def stream_to_file(response, folder, fallback):
         target.unlink(missing_ok=True)
         raise RuntimeError("El servidor devolvió un archivo vacío.")
     return target
+
+
+def is_okru_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in {"ok.ru", "www.ok.ru", "m.ok.ru", "odnoklassniki.ru", "www.odnoklassniki.ru"} and (
+        parsed.path.startswith("/video/") or parsed.path.startswith("/videoembed/")
+    )
+
+
+def download_okru_url(url, folder):
+    if not is_okru_url(url):
+        raise RuntimeError("Envía un enlace público de vídeo de OK.ru.")
+    validate_public_url(url)
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError("Falta el módulo de descarga de OK.ru en el servidor.") from exc
+
+    output_template = str(Path(folder) / "okru_%(id)s.%(ext)s")
+    options = {
+        "format": "best[ext=mp4]/best",
+        "outtmpl": output_template,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 2,
+        "fragment_retries": 2,
+        "socket_timeout": 30,
+        "max_filesize": MAX_DOWNLOAD_BYTES,
+        "merge_output_format": "mp4",
+        "overwrites": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as downloader:
+            info = downloader.extract_info(url, download=True)
+            candidates = []
+            if isinstance(info, dict):
+                if info.get("filepath"):
+                    candidates.append(Path(info["filepath"]))
+                if info.get("_filename"):
+                    candidates.append(Path(info["_filename"]))
+                for item in info.get("requested_downloads") or []:
+                    if item.get("filepath"):
+                        candidates.append(Path(item["filepath"]))
+                try:
+                    candidates.append(Path(downloader.prepare_filename(info)))
+                except Exception:
+                    pass
+            candidates.extend(Path(folder).glob("okru_*"))
+            result = next((item for item in candidates if item.is_file()), None)
+            if result is None:
+                raise RuntimeError("OK.ru no entregó un archivo de vídeo descargable.")
+            if result.stat().st_size > MAX_DOWNLOAD_BYTES:
+                result.unlink(missing_ok=True)
+                raise RuntimeError(f"El vídeo supera el límite de {MAX_FILE_SIZE_MB} MB.")
+            return result
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        log.exception("Falló la extracción de OK.ru")
+        raise RuntimeError("No se pudo descargar ese vídeo de OK.ru. Comprueba que sea público y que no requiera iniciar sesión o una región permitida.") from exc
 
 
 def download_url(url, folder):
@@ -315,13 +403,49 @@ async def deny(message):
 
 
 async def start_handler(client, message):
-    if await deny(message):
+    config = load_welcome_config()
+    welcome_text = (config.get("text") or
+                    "¡Hola! Bienvenido/a. Envíame un enlace público para descargarlo.")
+    media_id = config.get("file_id")
+    media_type = config.get("type")
+    if media_id and media_type == "photo":
+        await client.send_photo(message.chat.id, media_id, caption=welcome_text[:1024])
+    elif media_id and media_type == "animation":
+        await client.send_animation(message.chat.id, media_id, caption=welcome_text[:1024])
+    else:
+        await message.reply_text(welcome_text)
+
+
+async def set_welcome_handler(client, message):
+    if not is_owner(message.from_user.id if message.from_user else None):
+        await message.reply_text("Solo el propietario puede configurar la bienvenida.")
         return
-    await message.reply_text(
-        "¡Hola! Envíame un enlace público de MediaFire, Google Drive o descarga directa.\n\n"
-        f"Límite de descarga: {MAX_FILE_SIZE_MB} MB.\n"
-        "Los vídeos compatibles se envían como vídeo."
-    )
+    source = message.reply_to_message or message
+    media_type = None
+    media_id = None
+    if source.photo:
+        media_type, media_id = "photo", source.photo.file_id
+    elif source.animation:
+        media_type, media_id = "animation", source.animation.file_id
+    if not media_id:
+        await message.reply_text(
+            "Para configurar la bienvenida, responde a una foto o GIF con /setwelcome "
+            "y, si quieres, añade el texto después del comando."
+        )
+        return
+    command_text = message.text or message.caption or ""
+    parts = command_text.split(maxsplit=1)
+    welcome_text = parts[1].strip() if len(parts) > 1 else (source.caption or "¡Hola! Bienvenido/a.")
+    save_welcome_config({"type": media_type, "file_id": media_id, "text": welcome_text})
+    await message.reply_text("Bienvenida guardada. Los usuarios la verán al usar /start.")
+
+
+async def clear_welcome_handler(client, message):
+    if not is_owner(message.from_user.id if message.from_user else None):
+        await message.reply_text("Solo el propietario puede cambiar la bienvenida.")
+        return
+    save_welcome_config({})
+    await message.reply_text("Bienvenida personalizada eliminada. Se mostrará el saludo predeterminado.")
 
 
 async def id_handler(client, message):
@@ -353,7 +477,10 @@ async def link_handler(client, message):
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
-            path = await asyncio.to_thread(download_url, url, folder)
+            if is_okru_url(url):
+                path = await asyncio.to_thread(download_okru_url, url, folder)
+            else:
+                path = await asyncio.to_thread(download_url, url, folder)
             if path.suffix.lower() in {".zip", ".rar"}:
                 extract_dir = Path(folder) / "extracted"
                 await status.edit_text(f"Descarga completada: {path.name}. Extrayendo archivos…")
@@ -404,6 +531,8 @@ async def run():
         workers=4,
     )
     bot.add_handler(MessageHandler(start_handler, filters.private & filters.command("start")))
+    bot.add_handler(MessageHandler(set_welcome_handler, filters.private & filters.command("setwelcome")))
+    bot.add_handler(MessageHandler(clear_welcome_handler, filters.private & filters.command("clearwelcome")))
     bot.add_handler(MessageHandler(id_handler, filters.private & filters.command("id")))
     bot.add_handler(MessageHandler(help_handler, filters.private & filters.command(["help", "ayuda"])))
     # Pyrogram's filters.command is a factory and requires a command list.
@@ -411,7 +540,7 @@ async def run():
     bot.add_handler(
         MessageHandler(
             link_handler,
-            filters.private & filters.text & ~filters.command(["start", "id", "help", "ayuda"]),
+            filters.private & filters.text & ~filters.command(["start", "id", "help", "ayuda", "setwelcome", "clearwelcome"]),
         )
     )
 
