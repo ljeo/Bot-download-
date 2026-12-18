@@ -18,7 +18,7 @@ import requests
 from aiohttp import web
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction
-from pyrogram.errors import RPCError
+from pyrogram.errors import FloodWait, RPCError
 from pyrogram.handlers import MessageHandler
 
 logging.basicConfig(
@@ -553,7 +553,25 @@ async def run():
     runner = web.AppRunner(web_app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await bot.start()
+    # Telegram may temporarily rate-limit bot authorization (ImportBotAuthorization).
+    # Keep the Render process alive and retry only after Telegram's requested wait.
+    while True:
+        try:
+            await bot.start()
+            break
+        except FloodWait as exc:
+            wait_seconds = max(int(getattr(exc, "value", 1)), 1) + 5
+            log.warning(
+                "Telegram aplicó FLOOD_WAIT durante el inicio. "
+                "Se volverá a intentar en %s segundos; no reinicies el servicio.",
+                wait_seconds,
+            )
+            try:
+                if bot.is_connected:
+                    await bot.stop()
+            except Exception:
+                log.exception("No se pudo cerrar limpiamente la conexión tras FLOOD_WAIT")
+            await asyncio.sleep(wait_seconds)
     await site.start()
     log.info("Bot Pyrogram iniciado; comprobación web en el puerto %s", PORT)
     try:
