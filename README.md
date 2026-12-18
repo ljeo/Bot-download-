@@ -7,7 +7,7 @@ Bot privado de Telegram para descargar enlaces públicos de MediaFire y TeraBox.
 - MediaFire: primero intenta resolver el enlace con yt-dlp y, si falla, usa un descargador alternativo que obtiene el enlace desde el botón oficial de descarga.
 - TeraBox: utiliza yt-dlp cuando el enlace es compatible.
 - Límite de descarga predeterminado: 4096 MB (4 GiB). Se puede cambiar con MAX_FILE_SIZE_MB.
-- Los archivos de hasta 50 MB se envían como un documento. Los archivos mayores se dividen en partes de 49 MiB para ajustarse al límite actual de subida de Telegram. El usuario debe descargar todas las partes y unirlas en orden.
+- Los archivos de hasta 50 MB se envían como **vídeo** mediante send_video, con reproducción en streaming habilitada. Los vídeos mayores se descargan si no superan el límite configurado, pero el Bot API alojado de Telegram no permite enviarlos como un único vídeo.
 
 ## Variables de entorno
 
