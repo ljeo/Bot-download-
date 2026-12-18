@@ -231,7 +231,7 @@ async def link_handler(client, message):
     if await deny(message):
         return
     text = message.text or ""
-    match = re.search(r"https?://[^\\s<>]+", text, re.IGNORECASE)
+    match = re.search(r"https?://[^\s<>]+", text, re.IGNORECASE)
     if not match:
         await message.reply_text("Envíame un enlace válido.")
         return
