@@ -4,6 +4,8 @@ import mimetypes
 import os
 import re
 import socket
+import stat
+import zipfile
 import tempfile
 from email.message import Message
 from html.parser import HTMLParser
@@ -203,6 +205,107 @@ def download_url(url, folder):
         return stream_to_file(response, folder, fallback)
 
 
+def _safe_archive_target(root, member_name):
+    # Reject absolute paths and traversal attempts before writing anything.
+    normalized = member_name.replace("\\\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        raise RuntimeError("El comprimido contiene una ruta no permitida.")
+    target = (root / normalized).resolve()
+    base = root.resolve()
+    if target != base and base not in target.parents:
+        raise RuntimeError("El comprimido intenta escribir fuera de su carpeta.")
+    return target
+
+
+def extract_archive(archive_path, destination):
+    """Extract ZIP/RAR safely, with limits against archive bombs."""
+    archive_path = Path(archive_path)
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    suffix = archive_path.suffix.lower()
+    extracted = []
+    total = 0
+    max_members = 100
+
+    if suffix == ".zip":
+        archive = zipfile.ZipFile(archive_path)
+        members = archive.infolist()
+        if len(members) > max_members:
+            archive.close()
+            raise RuntimeError(f"El comprimido contiene más de {max_members} elementos.")
+        try:
+            for info in members:
+                if info.is_dir():
+                    continue
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise RuntimeError("El ZIP contiene enlaces simbólicos no permitidos.")
+                target = _safe_archive_target(destination, info.filename)
+                total += info.file_size
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise RuntimeError("El contenido extraído supera el límite configurado.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                written = 0
+                with archive.open(info, "r") as source, target.open("wb") as output:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > info.file_size or written > MAX_DOWNLOAD_BYTES:
+                            raise RuntimeError("Tamaño inesperado dentro del ZIP.")
+                        output.write(chunk)
+                if written != info.file_size:
+                    raise RuntimeError("Un archivo del ZIP está incompleto.")
+                extracted.append(target)
+        finally:
+            archive.close()
+
+    elif suffix == ".rar":
+        try:
+            import rarfile
+        except ImportError as exc:
+            raise RuntimeError("Falta el soporte RAR en el servidor.") from exc
+        try:
+            archive = rarfile.RarFile(archive_path)
+            members = archive.infolist()
+            if len(members) > max_members:
+                raise RuntimeError(f"El comprimido contiene más de {max_members} elementos.")
+            with archive:
+                for info in members:
+                    if info.isdir():
+                        continue
+                    if info.is_symlink():
+                        raise RuntimeError("El RAR contiene enlaces simbólicos no permitidos.")
+                    target = _safe_archive_target(destination, info.filename)
+                    expected = getattr(info, "file_size", 0) or 0
+                    total += expected
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise RuntimeError("El contenido extraído supera el límite configurado.")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    written = 0
+                    with archive.open(info) as source, target.open("wb") as output:
+                        while True:
+                            chunk = source.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > MAX_DOWNLOAD_BYTES or (expected and written > expected):
+                                raise RuntimeError("Tamaño inesperado dentro del RAR.")
+                            output.write(chunk)
+                    if expected and written != expected:
+                        raise RuntimeError("Un archivo del RAR está incompleto.")
+                    extracted.append(target)
+        except rarfile.Error as exc:
+            raise RuntimeError("No se pudo extraer el RAR. Puede estar dañado o protegido con contraseña.") from exc
+    else:
+        return []
+
+    if not extracted:
+        raise RuntimeError("El comprimido no contiene archivos para enviar.")
+    return extracted
+
+
 async def deny(message):
     user = message.from_user
     if not is_authorized(user.id if user else None):
@@ -251,19 +354,29 @@ async def link_handler(client, message):
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
             path = await asyncio.to_thread(download_url, url, folder)
-            size = path.stat().st_size
-            await status.edit_text(f"Descarga completada: {path.name} ({size / 1024 / 1024:.1f} MB). Enviando…")
-            if path.suffix.lower() in VIDEO_EXTENSIONS:
-                if size > MAX_TELEGRAM_VIDEO_BYTES:
-                    raise RuntimeError("El vídeo supera el límite de subida de Telegram (aprox. 2 GB por archivo).")
-                await client.send_video(
-                    message.chat.id, str(path), caption=message.caption or None,
-                    supports_streaming=True,
-                )
+            if path.suffix.lower() in {".zip", ".rar"}:
+                extract_dir = Path(folder) / "extracted"
+                await status.edit_text(f"Descarga completada: {path.name}. Extrayendo archivos…")
+                files = await asyncio.to_thread(extract_archive, path, extract_dir)
+                await status.edit_text(f"Extracción completada: {len(files)} archivo(s). Enviando…")
             else:
-                await client.send_document(
-                    message.chat.id, str(path), caption=message.caption or None,
-                )
+                files = [path]
+                await status.edit_text(f"Descarga completada: {path.name} ({path.stat().st_size / 1024 / 1024:.1f} MB). Enviando…")
+
+            for index, file_path in enumerate(files):
+                size = file_path.stat().st_size
+                caption = message.caption or None if index == 0 else None
+                if file_path.suffix.lower() in VIDEO_EXTENSIONS:
+                    if size > MAX_TELEGRAM_VIDEO_BYTES:
+                        raise RuntimeError(f"El vídeo {file_path.name} supera el límite de subida de Telegram (aprox. 2 GB por archivo).")
+                    await client.send_video(
+                        message.chat.id, str(file_path), caption=caption,
+                        supports_streaming=True,
+                    )
+                else:
+                    await client.send_document(
+                        message.chat.id, str(file_path), caption=caption,
+                    )
         await status.delete()
     except Exception as exc:
         log.exception("Falló la descarga o el envío")
