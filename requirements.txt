@@ -6,3 +6,5 @@ aiohttp>=3.9,<4
 rarfile>=4.2,<6
 yt-dlp[default]>=2025.1.15
 async-mega-py==3.0.0
+
+torrentp==0.2.7

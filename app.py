@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import mimetypes
@@ -239,7 +240,7 @@ def is_okru_url(url):
     )
 
 
-def download_okru_url(url, folder):
+def download_okru_url(url, folder, quality="best"):
     if not is_okru_url(url):
         raise RuntimeError("Envía un enlace público de vídeo de OK.ru.")
     validate_public_url(url)
@@ -250,7 +251,7 @@ def download_okru_url(url, folder):
 
     output_template = str(Path(folder) / "okru_%(id)s.%(ext)s")
     options = {
-        "format": "best[ext=mp4]/best",
+        "format": (f"bestvideo[height<={int(quality[:-1])}]+bestaudio/best[height<={int(quality[:-1])}]/best" if quality.endswith("p") and quality[:-1].isdigit() else "best[ext=mp4]/best"),
         "outtmpl": output_template,
         "noplaylist": True,
         "quiet": True,
@@ -355,6 +356,74 @@ def download_mega_url(url, folder):
         log.exception("Falló la descarga desde MEGA")
         raise RuntimeError("No se pudo descargar el enlace de MEGA. Comprueba que sea público, válido y que no requiera contraseña o acceso privado.") from exc
 
+
+
+
+def is_torrent_url(url):
+    return url.lower().startswith("magnet:?") or (
+        url.lower().startswith(("http://", "https://"))
+        and urlparse(url).path.lower().endswith(".torrent")
+    )
+
+
+def download_torrent(url, folder):
+    from torrentp import TorrentDownloader
+    source = url
+    if url.lower().startswith(("http://", "https://")):
+        validate_public_url(url)
+        with requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True,
+                          allow_redirects=True, timeout=(30, 90)) as response:
+            response.raise_for_status()
+            validate_public_url(response.url)
+            torrent_file = stream_to_file(response, folder, "download.torrent")
+            if torrent_file.suffix.lower() != ".torrent":
+                torrent_file = torrent_file.with_suffix(".torrent")
+            source = str(torrent_file)
+    elif not url.lower().startswith("magnet:?"):
+        raise RuntimeError("Envía un enlace magnet o un archivo .torrent público.")
+    async def run_download():
+        downloader = TorrentDownloader(source, folder, low_memory=True, stop_after_download=True)
+        task = asyncio.create_task(downloader.start_download(download_speed=0, upload_speed=0))
+        try:
+            # Wait for magnet metadata, then enforce the configured size cap
+            # before the peer-to-peer payload is downloaded.
+            while downloader._downloader is None or downloader._downloader._file is None:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.5)
+            torrent_handle = downloader._downloader._file
+            while not torrent_handle.has_metadata():
+                if task.done():
+                    await task
+                await asyncio.sleep(0.5)
+            wanted = int(torrent_handle.status().total_wanted)
+            if wanted > MAX_DOWNLOAD_BYTES:
+                downloader.stop_download()
+                task.cancel()
+                raise RuntimeError(f"El torrent supera el límite de {MAX_FILE_SIZE_MB} MB.")
+            await task
+        finally:
+            if downloader._session:
+                downloader.stop_download()
+    try:
+        asyncio.run(run_download())
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        log.exception("Falló la descarga torrent")
+        raise RuntimeError("No se pudo completar el torrent. Comprueba que tenga fuentes activas y que el enlace sea válido.") from exc
+    files = [p for p in Path(folder).rglob("*") if p.is_file() and p.suffix.lower() != ".torrent"]
+    if not files:
+        raise RuntimeError("El torrent terminó sin archivos descargados.")
+    if len(files) > 100 or sum(p.stat().st_size for p in files) > MAX_DOWNLOAD_BYTES:
+        raise RuntimeError("El contenido torrent supera los límites de tamaño o cantidad de archivos.")
+    if len(files) == 1:
+        return files[0]
+    archive_path = Path(folder) / "torrent_download.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:
+        for item in files:
+            archive.write(item, arcname=item.relative_to(folder))
+    return archive_path
 
 def download_url(url, folder):
     validate_public_url(url)
@@ -568,10 +637,11 @@ async def help_handler(client, message):
     if await deny(message):
         return
     await message.reply_text(
-        "Servicios: MediaFire, Google Drive y enlaces directos HTTP/HTTPS.\n"
+        "Servicios: MEGA, OK.ru, MediaFire, Google Drive, enlaces directos y torrents.\n"
         f"Límite de descarga: {MAX_FILE_SIZE_MB} MB (4 GB por defecto).\n"
-        "Los vídeos se envían con send_video; otros tipos de archivo se envían como documento.\n"
-        "El enlace debe ser público y no requerir inicio de sesión, contraseña ni CAPTCHA."
+        "Para OK.ru añade la calidad al mensaje: 480p, 720p o 1080p.\n"
+        "Los torrents requieren fuentes activas; descarga solo contenido que tengas derecho a obtener.\n"
+        "Los enlaces web deben ser públicos y no requerir inicio de sesión, contraseña ni CAPTCHA."
     )
 
 
@@ -579,29 +649,42 @@ async def link_handler(client, message):
     if await deny(message):
         return
     text = message.text or ""
-    match = re.search(r"https?://[^\s<>]+", text, re.IGNORECASE)
+    match = re.search(r"(?:https?://[^\s<>]+|magnet:\?[^\s<>]+)", text, re.IGNORECASE)
     if not match:
-        await message.reply_text("Envíame un enlace válido.")
+        await message.reply_text("Envíame un enlace HTTP/HTTPS, magnet o torrent público.")
         return
     url = match.group(0).rstrip(".,);]")
-    status = await message.reply_text("Enlace recibido. Preparando la descarga…")
+    quality_match = re.search(r"\b(144|240|360|480|720|1080|1440|2160)p\b", text, re.IGNORECASE)
+    quality = quality_match.group(1) + "p" if quality_match else "best"
+    status = await message.reply_text(
+        "📥 <b>Descarga iniciada</b>\n━━━━━━━━━━━━━━━━━━\n🔗 <i>Enlace recibido</i>\n⏳ Preparando el archivo…",
+        parse_mode="html",
+    )
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
-            if is_mega_url(url):
+            if is_torrent_url(url):
+                await status.edit_text("🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes y descargando…", parse_mode="html")
+                path = await asyncio.to_thread(download_torrent, url, folder)
+            elif is_mega_url(url):
                 path = await asyncio.to_thread(download_mega_url, url, folder)
             elif is_okru_url(url):
-                path = await asyncio.to_thread(download_okru_url, url, folder)
+                path = await asyncio.to_thread(download_okru_url, url, folder, quality)
             else:
                 path = await asyncio.to_thread(download_url, url, folder)
             if path.suffix.lower() in {".zip", ".rar"}:
                 extract_dir = Path(folder) / "extracted"
-                await status.edit_text(f"Descarga completada: {path.name}. Extrayendo archivos…")
+                await status.edit_text(f"✅ <b>Descarga completada</b>\n📦 <code>{html.escape(path.name)}</code>\n\n🗂 Extrayendo archivos…", parse_mode="html")
                 files = await asyncio.to_thread(extract_archive, path, extract_dir)
-                await status.edit_text(f"Extracción completada: {len(files)} archivo(s). Enviando…")
+                await status.edit_text(f"✅ <b>Extracción completada</b>\n📁 {len(files)} archivo(s)\n\n📤 Preparando envío a Telegram…", parse_mode="html")
             else:
                 files = [path]
-                await status.edit_text(f"Descarga completada: {path.name} ({path.stat().st_size / 1024 / 1024:.1f} MB). Enviando…")
+                await status.edit_text(
+                    f"✅ <b>Descarga completada</b>\n🎬 <code>{html.escape(path.name)}</code>\n"
+                    f"💾 <b>Tamaño:</b> {path.stat().st_size / 1024 / 1024:.1f} MB\n\n"
+                    "📤 <b>Enviando a Telegram…</b>",
+                    parse_mode="html",
+                )
 
             for index, file_path in enumerate(files):
                 size = file_path.stat().st_size
