@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import stat
+import subprocess
 import zipfile
 import tempfile
 from email.message import Message
@@ -50,6 +51,49 @@ VIDEO_EXTENSIONS = {
 }
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
 
+
+
+def get_video_metadata_and_thumbnail(video_path, folder):
+    """Read video metadata and create a Telegram-compatible JPEG thumbnail."""
+    metadata = {"duration": 0, "width": 0, "height": 0, "thumb": None}
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries",
+                "format=duration:stream=width,height",
+                "-of", "json", str(video_path),
+            ],
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+        data = json.loads(probe.stdout or "{}")
+        duration = float((data.get("format") or {}).get("duration") or 0)
+        streams = data.get("streams") or []
+        video_stream = next(
+            (stream for stream in streams if stream.get("width") and stream.get("height")),
+            {},
+        )
+        metadata["duration"] = max(int(duration), 0)
+        metadata["width"] = int(video_stream.get("width") or 0)
+        metadata["height"] = int(video_stream.get("height") or 0)
+
+        # Sample a little into the video rather than always taking a possibly
+        # black opening frame. Telegram accepts a small JPEG thumbnail.
+        seek = min(max(duration * 0.1, 1.0), 10.0) if duration > 0 else 1.0
+        thumb_path = Path(folder) / (Path(video_path).stem + "_thumb.jpg")
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", str(seek), "-i", str(video_path),
+                "-frames:v", "1", "-vf", "scale=320:-2",
+                "-q:v", "3", str(thumb_path),
+            ],
+            capture_output=True, text=True, timeout=45, check=True,
+        )
+        if thumb_path.is_file() and 0 < thumb_path.stat().st_size <= 200 * 1024:
+            metadata["thumb"] = str(thumb_path)
+    except Exception:
+        log.exception("No se pudieron preparar los metadatos o la miniatura del vídeo")
+    return metadata
 
 def is_authorized(user_id):
     return user_id is not None and user_id in ALLOWED_USERS
@@ -500,9 +544,22 @@ async def link_handler(client, message):
                 if file_path.suffix.lower() in VIDEO_EXTENSIONS:
                     if size > MAX_TELEGRAM_VIDEO_BYTES:
                         raise RuntimeError(f"El vídeo {file_path.name} supera el límite de subida de Telegram (aprox. 2 GB por archivo).")
+                    video_metadata = await asyncio.to_thread(
+                        get_video_metadata_and_thumbnail, file_path, folder
+                    )
+                    send_options = {
+                        "caption": caption,
+                        "supports_streaming": True,
+                    }
+                    if video_metadata["duration"] > 0:
+                        send_options["duration"] = video_metadata["duration"]
+                    if video_metadata["width"] > 0 and video_metadata["height"] > 0:
+                        send_options["width"] = video_metadata["width"]
+                        send_options["height"] = video_metadata["height"]
+                    if video_metadata["thumb"]:
+                        send_options["thumb"] = video_metadata["thumb"]
                     await client.send_video(
-                        message.chat.id, str(file_path), caption=caption,
-                        supports_streaming=True,
+                        message.chat.id, str(file_path), **send_options,
                     )
                 else:
                     await client.send_document(
