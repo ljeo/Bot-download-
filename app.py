@@ -732,12 +732,11 @@ def extract_archive(archive_path, destination):
 
 def extract_archives_recursively(files, destination, depth=0):
     """Extract nested ZIP/RAR files, including RARs inside torrent bundles."""
-    if depth > 3:
-        raise RuntimeError("Los comprimidos están anidados a demasiados niveles.")
-    pending = list(files)
+    pending = [(Path(item), depth) for item in files]
     output = []
+    archive_number = 0
     while pending:
-        item = Path(pending.pop(0))
+        item, level = pending.pop(0)
         if not item.is_file():
             continue
         name = item.name.lower()
@@ -746,12 +745,16 @@ def extract_archives_recursively(files, destination, depth=0):
             continue
         if re.search(r"\.r\d{2}$", name):
             continue
-        if item.suffix.lower() not in {".zip", ".rar"} and not re.search(r"\.part1\.rar$", name):
+        is_rar_part_one = bool(re.search(r"\.part1\.rar$", name))
+        if item.suffix.lower() not in {".zip", ".rar"} and not is_rar_part_one:
             output.append(item)
             continue
-        target_dir = Path(destination) / f"nested_{depth}_{len(output)}"
+        if level >= 3:
+            raise RuntimeError("Los comprimidos están anidados a demasiados niveles.")
+        target_dir = Path(destination) / f"nested_{level}_{archive_number}"
+        archive_number += 1
         children = extract_archive(item, target_dir)
-        pending = children + pending
+        pending.extend((child, level + 1) for child in children)
     return output
 
 
