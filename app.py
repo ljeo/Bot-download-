@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import stat
+import shutil
 import subprocess
 import zipfile
 import tempfile
@@ -367,7 +368,7 @@ def is_torrent_url(url):
     )
 
 
-def download_torrent(url, folder):
+def download_torrent(url, folder, progress_callback=None):
     from torrentp import TorrentDownloader
     source = url
     if url.lower().startswith(("http://", "https://")):
@@ -381,13 +382,25 @@ def download_torrent(url, folder):
                 torrent_file = torrent_file.with_suffix(".torrent")
             source = str(torrent_file)
     elif not url.lower().startswith("magnet:?"):
-        raise RuntimeError("Envía un enlace magnet o un archivo .torrent público.")
+        raise RuntimeError("Envía un enlace magnet, un hash de 40 caracteres o un archivo .torrent público.")
+
+    def report_progress(phase, downloaded=0, total=0, peers=0, rate=0):
+        if progress_callback:
+            try:
+                progress_callback({
+                    "phase": phase, "downloaded": downloaded, "total": total,
+                    "peers": peers, "rate": rate,
+                })
+            except Exception:
+                log.exception("No se pudo actualizar el progreso del torrent")
+
     async def run_download():
         # Keep TorrentP's low-memory profile for Render's limited RAM, but
         # monitor metadata, peer availability and payload progress explicitly.
         downloader = TorrentDownloader(source, folder, low_memory=True, stop_after_download=True)
         task = asyncio.create_task(downloader.start_download(download_speed=0, upload_speed=0))
         try:
+            report_progress("metadata")
             metadata_started = time.monotonic()
             while downloader._downloader is None or downloader._downloader._file is None:
                 if task.done():
@@ -414,6 +427,11 @@ def download_torrent(url, folder):
                 wanted,
                 int(getattr(initial_status, "num_peers", 0) or 0),
             )
+            report_progress(
+                "downloading", int(getattr(initial_status, "total_wanted_done", 0) or 0),
+                wanted, int(getattr(initial_status, "num_peers", 0) or 0),
+                int(getattr(initial_status, "download_rate", 0) or 0),
+            )
             download_started = time.monotonic()
             last_progress_at = download_started
             last_log_at = 0
@@ -429,6 +447,8 @@ def download_torrent(url, folder):
                 if done > last_done:
                     last_done = done
                     last_progress_at = now
+
+                report_progress("downloading", done, wanted, peers, rate)
 
                 if now - last_log_at >= 30:
                     log.info(
@@ -447,6 +467,7 @@ def download_torrent(url, folder):
                 await asyncio.sleep(5)
 
             await task
+            report_progress("complete", wanted, wanted, 0, 0)
         finally:
             if downloader._session:
                 downloader.stop_download()
@@ -503,7 +524,7 @@ def resolve_ext_torrent_url(url):
         if status_code == 403:
             raise RuntimeError(
                 "EXT rechazó el acceso desde Render (HTTP 403). No se puede abrir esa ficha automáticamente. "
-                "Abre EXT en tu navegador y envía al bot el enlace magnet:?… o el enlace directo al archivo .torrent."
+                "Abre la ficha en tu navegador, pulsa \"View Hash\" y envía al bot: HASH: seguido de los 40 caracteres hexadecimales. También puedes enviar el magnet o el .torrent directamente."
             ) from exc
         if status_code == 429:
             raise RuntimeError(
@@ -667,48 +688,71 @@ def extract_archive(archive_path, destination):
             archive.close()
 
     elif suffix == ".rar":
-        try:
-            import rarfile
-        except ImportError as exc:
-            raise RuntimeError("Falta el soporte RAR en el servidor.") from exc
-        try:
-            archive = rarfile.RarFile(archive_path)
-            members = archive.infolist()
-            if len(members) > max_members:
+        if not shutil.which("unar"):
+            raise RuntimeError(
+                "El soporte RAR necesita el programa unar en Render. "
+                "Configura el Build Command como: bash .render-build.sh"
+            )
+        # unar handles modern RAR5 and multi-volume sets (part1/part2 or .r00)
+        # when all volumes are present in the same source directory.
+        result = subprocess.run(
+            ["unar", "-q", "-o", str(destination), str(archive_path)],
+            capture_output=True, text=True, timeout=900, check=False,
+        )
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            if re.search(r"password|encrypted|passphrase", details, re.IGNORECASE):
+                raise RuntimeError("El RAR está protegido con contraseña; envía un archivo sin contraseña.")
+            raise RuntimeError(
+                "No se pudo extraer el RAR. Comprueba que estén todas las partes "
+                "(.part1.rar, .part2.rar, etc.) y que el archivo no esté dañado."
+            )
+        base = destination.resolve()
+        for item in destination.rglob("*"):
+            if item.is_symlink():
+                raise RuntimeError("El RAR contiene enlaces simbólicos no permitidos.")
+            if not item.is_file():
+                continue
+            resolved = item.resolve()
+            if resolved != base and base not in resolved.parents:
+                raise RuntimeError("El RAR contiene una ruta de extracción no permitida.")
+            total += item.stat().st_size
+            if total > MAX_DOWNLOAD_BYTES:
+                raise RuntimeError("El contenido extraído supera el límite configurado.")
+            extracted.append(item)
+            if len(extracted) > max_members:
                 raise RuntimeError(f"El comprimido contiene más de {max_members} elementos.")
-            with archive:
-                for info in members:
-                    if info.isdir():
-                        continue
-                    if info.is_symlink():
-                        raise RuntimeError("El RAR contiene enlaces simbólicos no permitidos.")
-                    target = _safe_archive_target(destination, info.filename)
-                    expected = getattr(info, "file_size", 0) or 0
-                    total += expected
-                    if total > MAX_DOWNLOAD_BYTES:
-                        raise RuntimeError("El contenido extraído supera el límite configurado.")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    written = 0
-                    with archive.open(info) as source, target.open("wb") as output:
-                        while True:
-                            chunk = source.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            written += len(chunk)
-                            if written > MAX_DOWNLOAD_BYTES or (expected and written > expected):
-                                raise RuntimeError("Tamaño inesperado dentro del RAR.")
-                            output.write(chunk)
-                    if expected and written != expected:
-                        raise RuntimeError("Un archivo del RAR está incompleto.")
-                    extracted.append(target)
-        except rarfile.Error as exc:
-            raise RuntimeError("No se pudo extraer el RAR. Puede estar dañado o protegido con contraseña.") from exc
     else:
         return []
 
     if not extracted:
         raise RuntimeError("El comprimido no contiene archivos para enviar.")
     return extracted
+
+
+def extract_archives_recursively(files, destination, depth=0):
+    """Extract nested ZIP/RAR files, including RARs inside torrent bundles."""
+    if depth > 3:
+        raise RuntimeError("Los comprimidos están anidados a demasiados niveles.")
+    pending = list(files)
+    output = []
+    while pending:
+        item = Path(pending.pop(0))
+        if not item.is_file():
+            continue
+        name = item.name.lower()
+        # A multipart RAR set is extracted once, starting from part1.
+        if re.search(r"\.part\d+\.rar$", name) and not re.search(r"\.part1\.rar$", name):
+            continue
+        if re.search(r"\.r\d{2}$", name):
+            continue
+        if item.suffix.lower() not in {".zip", ".rar"} and not re.search(r"\.part1\.rar$", name):
+            output.append(item)
+            continue
+        target_dir = Path(destination) / f"nested_{depth}_{len(output)}"
+        children = extract_archive(item, target_dir)
+        pending = children + pending
+    return output
 
 
 async def deny(message):
@@ -778,6 +822,7 @@ async def help_handler(client, message):
         f"Límite de descarga: {MAX_FILE_SIZE_MB} MB (4 GB por defecto).\n"
         "Para OK.ru añade la calidad al mensaje: 480p, 720p o 1080p.\n"
         "Los torrents requieren fuentes activas; descarga solo contenido que tengas derecho a obtener.\n"
+        "EXT: si la página devuelve 403, abre View Hash y envía HASH: seguido de los 40 caracteres.\n"
         "Los enlaces web deben ser públicos y no requerir inicio de sesión, contraseña ni CAPTCHA."
     )
 
@@ -786,11 +831,18 @@ async def link_handler(client, message):
     if await deny(message):
         return
     text = message.text or ""
+    hash_match = re.search(r"\b(?:hash|infohash)\s*[:=]\s*([a-f0-9]{40})\b", text, re.IGNORECASE)
     match = re.search(r"(?:https?://[^\s<>]+|magnet:\?[^\s<>]+)", text, re.IGNORECASE)
-    if not match:
-        await message.reply_text("Envíame un enlace HTTP/HTTPS, magnet o torrent público.")
+    if hash_match:
+        url = f"magnet:?xt=urn:btih:{hash_match.group(1)}"
+    elif match:
+        url = match.group(0).rstrip(".,);]")
+    else:
+        await message.reply_text(
+            "Envíame un enlace HTTP/HTTPS, magnet, torrent público o el hash de EXT así: HASH: 40_caracteres"
+        )
         return
-    url = match.group(0).rstrip(".,);]")
+
     quality_match = re.search(r"\b(144|240|360|480|720|1080|1440|2160)p\b", text, re.IGNORECASE)
     quality = quality_match.group(1) + "p" if quality_match else "best"
     status = await message.reply_text(
@@ -800,25 +852,93 @@ async def link_handler(client, message):
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
+            loop = asyncio.get_running_loop()
+            last_status_edit = [0.0]
+
+            def torrent_progress(info):
+                now = time.monotonic()
+                if info.get("phase") == "downloading" and now - last_status_edit[0] < 10:
+                    return
+                last_status_edit[0] = now
+                phase = info.get("phase")
+                if phase == "metadata":
+                    text_out = (
+                        "🧲 <b>Torrent conectado</b>\n━━━━━━━━━━━━━━━━━━\n"
+                        "🔎 Obteniendo información y buscando fuentes…"
+                    )
+                elif phase == "complete":
+                    text_out = (
+                        "✅ <b>Descarga torrent completada</b>\n━━━━━━━━━━━━━━━━━━\n"
+                        "📦 Preparando archivos y comprobando comprimidos…"
+                    )
+                else:
+                    downloaded = int(info.get("downloaded", 0) or 0)
+                    total = int(info.get("total", 0) or 0)
+                    peers = int(info.get("peers", 0) or 0)
+                    rate = int(info.get("rate", 0) or 0)
+                    percent = min(100.0, downloaded * 100.0 / total) if total else 0.0
+                    def human_size(value):
+                        amount = float(value)
+                        for unit in ("B", "KB", "MB", "GB", "TB"):
+                            if amount < 1024 or unit == "TB":
+                                return f"{amount:.1f} {unit}"
+                            amount /= 1024
+                    text_out = (
+                        "🧲 <b>Descargando torrent</b>\n━━━━━━━━━━━━━━━━━━\n"
+                        f"📊 <b>Progreso:</b> {percent:.1f}%\n"
+                        f"📥 <b>Descargado:</b> {human_size(downloaded)} / {human_size(total)}\n"
+                        f"🚀 <b>Velocidad:</b> {human_size(rate)}/s\n"
+                        f"🌐 <b>Peers:</b> {peers}\n"
+                        "━━━━━━━━━━━━━━━━━━\n⏳ La descarga continúa…"
+                    )
+                future = asyncio.run_coroutine_threadsafe(
+                    status.edit_text(text_out, parse_mode=ParseMode.HTML), loop
+                )
+                def log_edit_result(done_future):
+                    try:
+                        done_future.result()
+                    except Exception:
+                        log.debug("El mensaje de progreso ya no se pudo editar", exc_info=True)
+                future.add_done_callback(log_edit_result)
+
             if is_ext_page_url(url):
-                await status.edit_text("🔎 <b>Analizando página de EXT</b>\n━━━━━━━━━━━━━━━━━━\n🧲 Buscando enlace magnet o archivo .torrent…", parse_mode=ParseMode.HTML)
+                await status.edit_text(
+                    "🔎 <b>Analizando página de EXT</b>\n━━━━━━━━━━━━━━━━━━\n🧲 Buscando enlace magnet o archivo .torrent…",
+                    parse_mode=ParseMode.HTML,
+                )
                 torrent_url = await asyncio.to_thread(resolve_ext_torrent_url, url)
-                await status.edit_text("🧲 <b>Enlace torrent encontrado</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Conectando con las fuentes…", parse_mode=ParseMode.HTML)
-                path = await asyncio.to_thread(download_torrent, torrent_url, folder)
+                await status.edit_text(
+                    "🧲 <b>Enlace torrent encontrado</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Conectando con las fuentes…",
+                    parse_mode=ParseMode.HTML,
+                )
+                path = await asyncio.to_thread(download_torrent, torrent_url, folder, torrent_progress)
             elif is_torrent_url(url):
-                await status.edit_text("🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes y descargando…", parse_mode=ParseMode.HTML)
-                path = await asyncio.to_thread(download_torrent, url, folder)
+                await status.edit_text(
+                    "🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes…",
+                    parse_mode=ParseMode.HTML,
+                )
+                path = await asyncio.to_thread(download_torrent, url, folder, torrent_progress)
             elif is_mega_url(url):
                 path = await asyncio.to_thread(download_mega_url, url, folder)
             elif is_okru_url(url):
                 path = await asyncio.to_thread(download_okru_url, url, folder, quality)
             else:
                 path = await asyncio.to_thread(download_url, url, folder)
+
             if path.suffix.lower() in {".zip", ".rar"}:
                 extract_dir = Path(folder) / "extracted"
-                await status.edit_text(f"✅ <b>Descarga completada</b>\n📦 <code>{html.escape(path.name)}</code>\n\n🗂 Extrayendo archivos…", parse_mode=ParseMode.HTML)
+                await status.edit_text(
+                    f"✅ <b>Descarga completada</b>\n📦 <code>{html.escape(path.name)}</code>\n\n🗂 Extrayendo archivos…",
+                    parse_mode=ParseMode.HTML,
+                )
                 files = await asyncio.to_thread(extract_archive, path, extract_dir)
-                await status.edit_text(f"✅ <b>Extracción completada</b>\n📁 {len(files)} archivo(s)\n\n📤 Preparando envío a Telegram…", parse_mode=ParseMode.HTML)
+                files = await asyncio.to_thread(
+                    extract_archives_recursively, files, Path(folder) / "nested_archives"
+                )
+                await status.edit_text(
+                    f"✅ <b>Extracción completada</b>\n📁 {len(files)} archivo(s)\n\n📤 Preparando envío a Telegram…",
+                    parse_mode=ParseMode.HTML,
+                )
             else:
                 files = [path]
                 await status.edit_text(
@@ -826,6 +946,13 @@ async def link_handler(client, message):
                     f"💾 <b>Tamaño:</b> {path.stat().st_size / 1024 / 1024:.1f} MB\n\n"
                     "📤 <b>Enviando a Telegram…</b>",
                     parse_mode=ParseMode.HTML,
+                )
+
+            # If a torrent delivered a standalone RAR, or an archive was extracted
+            # from a bundle, process it before sending the final files.
+            if files and any(p.suffix.lower() == ".rar" or p.suffix.lower() == ".zip" for p in files):
+                files = await asyncio.to_thread(
+                    extract_archives_recursively, files, Path(folder) / "nested_archives"
                 )
 
             for index, file_path in enumerate(files):
