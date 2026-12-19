@@ -510,22 +510,20 @@ def resolve_ext_torrent_url(url):
                 "EXT está limitando temporalmente las solicitudes (HTTP 429). "
                 "Abre la ficha en tu navegador y envía el magnet o el .torrent directamente."
             ) from exc
-        raise RuntimeError(f"EXT no permitió abrir la página (HTTP {status_code or 'desconocido'}). Envía el magnet o el .torrent directamente.") from exc
+        raise RuntimeError(
+            f"EXT no permitió abrir la página (HTTP {status_code or 'desconocido'}). "
+            "Envía el magnet o el .torrent directamente."
+        ) from exc
     except requests.RequestException as exc:
         raise RuntimeError(
             "No se pudo conectar con EXT desde Render. Abre la ficha en tu navegador y envía el magnet o el .torrent directamente."
         ) from exc
 
     final = urlparse(response.url)
-        if (final.hostname or "").lower().rstrip(".") not in {"ext.to", "www.ext.to"}:
-            raise RuntimeError("EXT redirigió a un dominio inesperado.")
-        if "text/html" not in response.headers.get("Content-Type", "").lower():
-            raise RuntimeError("EXT no devolvió una página HTML.")
-    except requests.RequestException as exc:
-        log.warning("No se pudo abrir la ficha de EXT: %s", exc)
-        raise RuntimeError(
-            "No se pudo abrir la página de EXT desde Render. Puede estar temporalmente inaccesible o exigir verificación del navegador."
-        ) from exc
+    if (final.hostname or "").lower().rstrip(".") not in {"ext.to", "www.ext.to"}:
+        raise RuntimeError("EXT redirigió a un dominio inesperado.")
+    if "text/html" not in response.headers.get("Content-Type", "").lower():
+        raise RuntimeError("EXT no devolvió una página HTML.")
 
     from bs4 import BeautifulSoup
     soup = BeautifulSoup(response.text, "html.parser")
@@ -563,7 +561,6 @@ def resolve_ext_torrent_url(url):
         "Abrí la ficha de EXT, pero no encontré un enlace magnet ni un archivo .torrent público. "
         "Si EXT exige verificación o bloquea el acceso automático, el bot no intentará saltarse esa protección."
     )
-
 
 def download_url(url, folder):
     validate_public_url(url)
