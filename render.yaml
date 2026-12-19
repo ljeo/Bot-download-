@@ -1,10 +1,10 @@
 services:
   - type: web
-    name: bot-download
-    runtime: python
+    name: Bot-download-
+    runtime: docker
     plan: free
-    buildCommand: apt-get update && apt-get install -y unar ffmpeg && pip install -r requirements.txt
-    startCommand: python app.py
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /
     envVars:
       - key: BOT_TOKEN
