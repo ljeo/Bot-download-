@@ -958,6 +958,32 @@ async def link_handler(client, message):
                     extract_archives_recursively, files, Path(folder) / "nested_archives"
                 )
 
+            last_upload_edit = [0.0]
+
+            async def upload_progress(current, total, filename, file_index, file_count):
+                now = time.monotonic()
+                if current < total and now - last_upload_edit[0] < 5:
+                    return
+                last_upload_edit[0] = now
+                percent = min(100.0, current * 100.0 / total) if total else 0.0
+                def human_size(value):
+                    amount = float(value)
+                    for unit in ("B", "KB", "MB", "GB", "TB"):
+                        if amount < 1024 or unit == "TB":
+                            return f"{amount:.1f} {unit}"
+                        amount /= 1024
+                try:
+                    await status.edit_text(
+                        "📤 <b>Enviando a Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
+                        f"📁 <b>Archivo:</b> {file_index}/{file_count}\n"
+                        f"🎞 <code>{html.escape(filename)}</code>\n"
+                        f"📊 <b>Progreso:</b> {percent:.1f}%\n"
+                        f"📤 <b>Enviado:</b> {human_size(current)} / {human_size(total)}",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    log.debug("No se pudo actualizar el progreso de subida", exc_info=True)
+
             for index, file_path in enumerate(files):
                 size = file_path.stat().st_size
                 caption = message.caption or None if index == 0 else None
@@ -970,6 +996,8 @@ async def link_handler(client, message):
                     send_options = {
                         "caption": caption,
                         "supports_streaming": True,
+                        "progress": upload_progress,
+                        "progress_args": (file_path.name, index + 1, len(files)),
                     }
                     if video_metadata["duration"] > 0:
                         send_options["duration"] = video_metadata["duration"]
@@ -984,6 +1012,8 @@ async def link_handler(client, message):
                 else:
                     await client.send_document(
                         message.chat.id, str(file_path), caption=caption,
+                        progress=upload_progress,
+                        progress_args=(file_path.name, index + 1, len(files)),
                     )
         await status.delete()
     except Exception as exc:
