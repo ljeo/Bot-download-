@@ -484,10 +484,10 @@ def resolve_ext_torrent_url(url):
 
     # Some pages embed these links in JSON or script text.
     page_text = html.unescape(response.text)
-    magnet_match = re.search(r"magnet:\\?[^\\s\"'<>]+", page_text, re.IGNORECASE)
+    magnet_match = re.search(r"magnet:\?[^\s\"'<>]+", page_text, re.IGNORECASE)
     if magnet_match:
         return magnet_match.group(0).rstrip(",;)")
-    torrent_match = re.search(r"https?://[^\\s\"'<>]+?\\.torrent(?:\\?[^\\s\"'<>]*)?", page_text, re.IGNORECASE)
+    torrent_match = re.search(r"https?://[^\s\"'<>]+?\.torrent(?:\?[^\s\"'<>]*)?", page_text, re.IGNORECASE)
     if torrent_match:
         direct = torrent_match.group(0).rstrip(",;)")
         validate_public_url(direct)
@@ -738,12 +738,12 @@ async def link_handler(client, message):
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
             if is_ext_page_url(url):
-                await status.edit_text("🔎 <b>Analizando página de EXT</b>\\n━━━━━━━━━━━━━━━━━━\\n🧲 Buscando enlace magnet o archivo .torrent…", parse_mode=ParseMode.HTML)
+                await status.edit_text("🔎 <b>Analizando página de EXT</b>\n━━━━━━━━━━━━━━━━━━\n🧲 Buscando enlace magnet o archivo .torrent…", parse_mode=ParseMode.HTML)
                 torrent_url = await asyncio.to_thread(resolve_ext_torrent_url, url)
-                await status.edit_text("🧲 <b>Enlace torrent encontrado</b>\\n━━━━━━━━━━━━━━━━━━\\n🌐 Conectando con las fuentes…", parse_mode=ParseMode.HTML)
+                await status.edit_text("🧲 <b>Enlace torrent encontrado</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Conectando con las fuentes…", parse_mode=ParseMode.HTML)
                 path = await asyncio.to_thread(download_torrent, torrent_url, folder)
             elif is_torrent_url(url):
-                await status.edit_text("🧲 <b>Conectando al torrent</b>\\n━━━━━━━━━━━━━━━━━━\\n🌐 Buscando fuentes y descargando…", parse_mode=ParseMode.HTML)
+                await status.edit_text("🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes y descargando…", parse_mode=ParseMode.HTML)
                 path = await asyncio.to_thread(download_torrent, url, folder)
             elif is_mega_url(url):
                 path = await asyncio.to_thread(download_mega_url, url, folder)
