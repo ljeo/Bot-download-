@@ -99,7 +99,9 @@ def get_video_metadata_and_thumbnail(video_path, folder):
     return metadata
 
 def is_authorized(user_id):
-    return user_id is not None and user_id in ALLOWED_USERS
+    # Public bot: any real Telegram user may use download and archive features.
+    # Owner-only welcome configuration remains protected by is_owner().
+    return user_id is not None
 
 
 def is_owner(user_id):
