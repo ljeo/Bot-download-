@@ -439,7 +439,7 @@ def download_torrent(url, folder, progress_callback=None):
             last_log_at = 0
             last_done = -1
 
-            while not task.done():
+            while True:
                 now = time.monotonic()
                 current = torrent_handle.status()
                 done = int(getattr(current, "total_wanted_done", 0) or 0)
@@ -459,6 +459,16 @@ def download_torrent(url, folder, progress_callback=None):
                     )
                     last_log_at = now
 
+                # TorrentP's task can finish before all wanted bytes are on disk.
+                # Never treat task completion as download completion by itself.
+                if done >= wanted:
+                    break
+                if task.done():
+                    await task
+                    raise RuntimeError(
+                        f"El motor torrent terminó antes de completar el archivo "
+                        f"({done}/{wanted} bytes; {done * 100.0 / wanted:.1f}%)."
+                    )
                 if now - download_started > 3600:
                     raise RuntimeError("El torrent superó el límite de espera de 60 minutos.")
                 if now - last_progress_at > 240:
@@ -962,47 +972,40 @@ async def link_handler(client, message):
 
             last_upload_edit = [0.0]
 
-            upload_state = {"last_progress": time.monotonic(), "current": 0, "total": 0}
+            upload_state = {
+                "last_progress": time.monotonic(), "current": 0, "total": 0,
+                "filename": "", "file_index": 0, "file_count": 0,
+                "dirty": False,
+            }
 
             def upload_progress(current, total, filename, file_index, file_count):
-                # Pyrogram progress callbacks are synchronous. Schedule UI edits
-                # on the bot event loop rather than returning an un-awaited coroutine.
-                now = time.monotonic()
-                upload_state.update({"last_progress": now, "current": current, "total": total})
-                if current < total and now - last_upload_edit[0] < 5:
-                    return
-                last_upload_edit[0] = now
-                percent = min(100.0, current * 100.0 / total) if total else 0.0
-                def human_size(value):
-                    amount = float(value)
-                    for unit in ("B", "KB", "MB", "GB", "TB"):
-                        if amount < 1024 or unit == "TB":
-                            return f"{amount:.1f} {unit}"
-                        amount /= 1024
-                text_out = (
-                    "📤 <b>Enviando a Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
-                    f"📁 <b>Archivo:</b> {file_index}/{file_count}\n"
-                    f"🎞 <code>{html.escape(filename)}</code>\n"
-                    f"📊 <b>Progreso:</b> {percent:.1f}%\n"
-                    f"📤 <b>Enviado:</b> {human_size(current)} / {human_size(total)}"
-                )
-                future = asyncio.run_coroutine_threadsafe(
-                    status.edit_text(text_out, parse_mode=ParseMode.HTML), loop
-                )
-                def log_edit_result(done_future):
-                    try:
-                        done_future.result()
-                    except Exception:
-                        log.debug("No se pudo actualizar el progreso de subida", exc_info=True)
-                future.add_done_callback(log_edit_result)
+                # Pyrogram invokes progress callbacks from its upload worker.
+                # Keep callbacks synchronous and data-only: never schedule
+                # Pyrogram coroutines from this worker thread.
+                upload_state.update({
+                    "last_progress": time.monotonic(),
+                    "current": current,
+                    "total": total,
+                    "filename": filename,
+                    "file_index": file_index,
+                    "file_count": file_count,
+                    "dirty": True,
+                })
 
             async def send_with_stall_guard(coro):
-                upload_state["last_progress"] = time.monotonic()
+                upload_state.update({
+                    "last_progress": time.monotonic(),
+                    "current": 0,
+                    "total": 0,
+                    "filename": "",
+                    "dirty": False,
+                })
                 task = asyncio.create_task(coro)
                 started = time.monotonic()
+                last_ui_edit = 0.0
                 try:
                     while not task.done():
-                        await asyncio.sleep(20)
+                        await asyncio.sleep(2)
                         now = time.monotonic()
                         if now - started > 3600:
                             task.cancel()
@@ -1010,6 +1013,34 @@ async def link_handler(client, message):
                         if now - upload_state["last_progress"] > 300:
                             task.cancel()
                             raise RuntimeError("La subida a Telegram no avanzó durante 5 minutos. El archivo sigue descargado en el servidor; vuelve a intentarlo.")
+                        if upload_state["dirty"] and now - last_ui_edit >= 5:
+                            current = int(upload_state["current"] or 0)
+                            total = int(upload_state["total"] or 0)
+                            filename = html.escape(upload_state["filename"] or "archivo")
+                            file_index = upload_state["file_index"]
+                            file_count = upload_state["file_count"]
+                            percent = min(100.0, current * 100.0 / total) if total else 0.0
+
+                            def human_size(value):
+                                amount = float(value)
+                                for unit in ("B", "KB", "MB", "GB", "TB"):
+                                    if amount < 1024 or unit == "TB":
+                                        return f"{amount:.1f} {unit}"
+                                    amount /= 1024
+
+                            text_out = (
+                                "📤 <b>Enviando a Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
+                                f"📁 <b>Archivo:</b> {file_index}/{file_count}\n"
+                                f"🎞 <code>{filename}</code>\n"
+                                f"📊 <b>Progreso:</b> {percent:.1f}%\n"
+                                f"📤 <b>Enviado:</b> {human_size(current)} / {human_size(total)}"
+                            )
+                            try:
+                                await status.edit_text(text_out, parse_mode=ParseMode.HTML)
+                            except Exception:
+                                log.debug("No se pudo actualizar el progreso de subida", exc_info=True)
+                            upload_state["dirty"] = False
+                            last_ui_edit = now
                     return await task
                 finally:
                     if not task.done():
