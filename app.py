@@ -382,10 +382,33 @@ def download_torrent(url, folder):
     elif not url.lower().startswith("magnet:?"):
         raise RuntimeError("Envía un enlace magnet o un archivo .torrent público.")
     async def run_download():
-        downloader = TorrentDownloader(source, folder, low_memory=True)
-        await downloader.start_download(download_speed=0, upload_speed=0)
+        downloader = TorrentDownloader(source, folder, low_memory=True, stop_after_download=True)
+        task = asyncio.create_task(downloader.start_download(download_speed=0, upload_speed=0))
+        try:
+            # Wait for magnet metadata, then enforce the configured size cap
+            # before the peer-to-peer payload is downloaded.
+            while downloader._downloader is None or downloader._downloader._file is None:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.5)
+            torrent_handle = downloader._downloader._file
+            while not torrent_handle.has_metadata():
+                if task.done():
+                    await task
+                await asyncio.sleep(0.5)
+            wanted = int(torrent_handle.status().total_wanted)
+            if wanted > MAX_DOWNLOAD_BYTES:
+                downloader.stop_download()
+                task.cancel()
+                raise RuntimeError(f"El torrent supera el límite de {MAX_FILE_SIZE_MB} MB.")
+            await task
+        finally:
+            if downloader._session:
+                downloader.stop_download()
     try:
         asyncio.run(run_download())
+    except RuntimeError:
+        raise
     except Exception as exc:
         log.exception("Falló la descarga torrent")
         raise RuntimeError("No se pudo completar el torrent. Comprueba que tenga fuentes activas y que el enlace sea válido.") from exc
@@ -394,7 +417,13 @@ def download_torrent(url, folder):
         raise RuntimeError("El torrent terminó sin archivos descargados.")
     if len(files) > 100 or sum(p.stat().st_size for p in files) > MAX_DOWNLOAD_BYTES:
         raise RuntimeError("El contenido torrent supera los límites de tamaño o cantidad de archivos.")
-    return files[0] if len(files) == 1 else Path(folder)
+    if len(files) == 1:
+        return files[0]
+    archive_path = Path(folder) / "torrent_download.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:
+        for item in files:
+            archive.write(item, arcname=item.relative_to(folder))
+    return archive_path
 
 def download_url(url, folder):
     validate_public_url(url)
