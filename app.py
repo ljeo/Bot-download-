@@ -960,8 +960,13 @@ async def link_handler(client, message):
 
             last_upload_edit = [0.0]
 
-            async def upload_progress(current, total, filename, file_index, file_count):
+            upload_state = {"last_progress": time.monotonic(), "current": 0, "total": 0}
+
+            def upload_progress(current, total, filename, file_index, file_count):
+                # Pyrogram progress callbacks are synchronous. Schedule UI edits
+                # on the bot event loop rather than returning an un-awaited coroutine.
                 now = time.monotonic()
+                upload_state.update({"last_progress": now, "current": current, "total": total})
                 if current < total and now - last_upload_edit[0] < 5:
                     return
                 last_upload_edit[0] = now
@@ -972,17 +977,42 @@ async def link_handler(client, message):
                         if amount < 1024 or unit == "TB":
                             return f"{amount:.1f} {unit}"
                         amount /= 1024
+                text_out = (
+                    "📤 <b>Enviando a Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
+                    f"📁 <b>Archivo:</b> {file_index}/{file_count}\n"
+                    f"🎞 <code>{html.escape(filename)}</code>\n"
+                    f"📊 <b>Progreso:</b> {percent:.1f}%\n"
+                    f"📤 <b>Enviado:</b> {human_size(current)} / {human_size(total)}"
+                )
+                future = asyncio.run_coroutine_threadsafe(
+                    status.edit_text(text_out, parse_mode=ParseMode.HTML), loop
+                )
+                def log_edit_result(done_future):
+                    try:
+                        done_future.result()
+                    except Exception:
+                        log.debug("No se pudo actualizar el progreso de subida", exc_info=True)
+                future.add_done_callback(log_edit_result)
+
+            async def send_with_stall_guard(coro):
+                upload_state["last_progress"] = time.monotonic()
+                task = asyncio.create_task(coro)
+                started = time.monotonic()
                 try:
-                    await status.edit_text(
-                        "📤 <b>Enviando a Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
-                        f"📁 <b>Archivo:</b> {file_index}/{file_count}\n"
-                        f"🎞 <code>{html.escape(filename)}</code>\n"
-                        f"📊 <b>Progreso:</b> {percent:.1f}%\n"
-                        f"📤 <b>Enviado:</b> {human_size(current)} / {human_size(total)}",
-                        parse_mode=ParseMode.HTML,
-                    )
-                except Exception:
-                    log.debug("No se pudo actualizar el progreso de subida", exc_info=True)
+                    while not task.done():
+                        await asyncio.sleep(20)
+                        now = time.monotonic()
+                        if now - started > 3600:
+                            task.cancel()
+                            raise RuntimeError("La subida superó el límite de 60 minutos.")
+                        if now - upload_state["last_progress"] > 300:
+                            task.cancel()
+                            raise RuntimeError("La subida a Telegram no avanzó durante 5 minutos. El archivo sigue descargado en el servidor; vuelve a intentarlo.")
+                    return await task
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
 
             for index, file_path in enumerate(files):
                 size = file_path.stat().st_size
@@ -1006,15 +1036,15 @@ async def link_handler(client, message):
                         send_options["height"] = video_metadata["height"]
                     if video_metadata["thumb"]:
                         send_options["thumb"] = video_metadata["thumb"]
-                    await client.send_video(
+                    await send_with_stall_guard(client.send_video(
                         message.chat.id, str(file_path), **send_options,
-                    )
+                    ))
                 else:
-                    await client.send_document(
+                    await send_with_stall_guard(client.send_document(
                         message.chat.id, str(file_path), caption=caption,
                         progress=upload_progress,
                         progress_args=(file_path.name, index + 1, len(files)),
-                    )
+                    ))
         await status.delete()
     except Exception as exc:
         log.exception("Falló la descarga o el envío")
@@ -1022,6 +1052,74 @@ async def link_handler(client, message):
         if isinstance(exc, RPCError):
             detail = "Telegram rechazó el archivo o no pudo completar la subida."
         await status.edit_text(f"No se pudo completar la operación: {detail[:700]}")
+
+
+
+
+async def archive_message_handler(client, message):
+    """Receive a RAR/ZIP sent as a Telegram document and return extracted files."""
+    if await deny(message):
+        return
+    document = message.document
+    if not document:
+        return
+    filename = safe_name(document.file_name or "archive.bin")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".rar", ".zip"}:
+        await message.reply_text("Por ahora puedo extraer archivos .rar y .zip enviados como documento.")
+        return
+    if document.file_size and document.file_size > MAX_DOWNLOAD_BYTES:
+        await message.reply_text(f"El comprimido supera el límite de {MAX_FILE_SIZE_MB} MB.")
+        return
+
+    status = await message.reply_text(
+        "📥 <b>Archivo recibido</b>\n━━━━━━━━━━━━━━━━━━\n⬇️ Descargando el comprimido…",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="bot-archive-") as folder:
+            archive_path = Path(folder) / filename
+            downloaded = await asyncio.wait_for(
+                client.download_media(message, file_name=str(archive_path)),
+                timeout=900,
+            )
+            if not downloaded or not archive_path.is_file():
+                raise RuntimeError("Telegram no entregó el archivo completo.")
+            await status.edit_text(
+                "🗂 <b>Extrayendo archivo</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"📦 <code>{html.escape(filename)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            extracted = await asyncio.wait_for(
+                asyncio.to_thread(extract_archive, archive_path, Path(folder) / "extracted"),
+                timeout=900,
+            )
+            extracted = await asyncio.to_thread(
+                extract_archives_recursively, extracted, Path(folder) / "nested"
+            )
+            if not extracted:
+                raise RuntimeError("El comprimido no contiene archivos para devolver.")
+            await status.edit_text(
+                f"✅ <b>Extracción completada</b>\n📁 {len(extracted)} archivo(s)\n"
+                "📤 Enviando los archivos…",
+                parse_mode=ParseMode.HTML,
+            )
+            for index, item in enumerate(extracted):
+                caption = f"📁 Extraído: {item.name}" if index == 0 else None
+                if item.suffix.lower() in VIDEO_EXTENSIONS and item.stat().st_size <= MAX_TELEGRAM_VIDEO_BYTES:
+                    await asyncio.wait_for(
+                        client.send_video(message.chat.id, str(item), caption=caption, supports_streaming=True),
+                        timeout=3600,
+                    )
+                else:
+                    await asyncio.wait_for(
+                        client.send_document(message.chat.id, str(item), caption=caption),
+                        timeout=3600,
+                    )
+        await status.edit_text("✅ <b>Listo.</b> Archivos extraídos y enviados.", parse_mode=ParseMode.HTML)
+    except Exception as exc:
+        log.exception("Falló la extracción de un archivo enviado por Telegram")
+        await status.edit_text(f"❌ No se pudo extraer el archivo: {html.escape(str(exc)[:600])}", parse_mode=ParseMode.HTML)
 
 
 async def health(request):
@@ -1040,12 +1138,14 @@ async def run():
         api_hash=API_HASH,
         bot_token=BOT_TOKEN,
         workers=4,
+        max_concurrent_transmissions=6,
     )
     bot.add_handler(MessageHandler(start_handler, filters.private & filters.command("start")))
     bot.add_handler(MessageHandler(set_welcome_handler, filters.private & filters.command("setwelcome")))
     bot.add_handler(MessageHandler(clear_welcome_handler, filters.private & filters.command("clearwelcome")))
     bot.add_handler(MessageHandler(id_handler, filters.private & filters.command("id")))
     bot.add_handler(MessageHandler(help_handler, filters.private & filters.command(["help", "ayuda"])))
+    bot.add_handler(MessageHandler(archive_message_handler, filters.private & filters.document))
     # Pyrogram's filters.command is a factory and requires a command list.
     # Exclude known bot commands so only ordinary text reaches the link handler.
     bot.add_handler(
