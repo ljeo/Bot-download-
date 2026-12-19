@@ -19,7 +19,7 @@ from ipaddress import ip_address
 import requests
 from aiohttp import web
 from pyrogram import Client, filters
-from pyrogram.enums import ChatAction
+from pyrogram.enums import ChatAction, ParseMode
 from pyrogram.errors import FloodWait, RPCError
 from pyrogram.handlers import MessageHandler
 
@@ -658,13 +658,13 @@ async def link_handler(client, message):
     quality = quality_match.group(1) + "p" if quality_match else "best"
     status = await message.reply_text(
         "📥 <b>Descarga iniciada</b>\n━━━━━━━━━━━━━━━━━━\n🔗 <i>Enlace recibido</i>\n⏳ Preparando el archivo…",
-        parse_mode="html",
+        parse_mode=ParseMode.HTML,
     )
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
             if is_torrent_url(url):
-                await status.edit_text("🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes y descargando…", parse_mode="html")
+                await status.edit_text("🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes y descargando…", parse_mode=ParseMode.HTML)
                 path = await asyncio.to_thread(download_torrent, url, folder)
             elif is_mega_url(url):
                 path = await asyncio.to_thread(download_mega_url, url, folder)
@@ -674,16 +674,16 @@ async def link_handler(client, message):
                 path = await asyncio.to_thread(download_url, url, folder)
             if path.suffix.lower() in {".zip", ".rar"}:
                 extract_dir = Path(folder) / "extracted"
-                await status.edit_text(f"✅ <b>Descarga completada</b>\n📦 <code>{html.escape(path.name)}</code>\n\n🗂 Extrayendo archivos…", parse_mode="html")
+                await status.edit_text(f"✅ <b>Descarga completada</b>\n📦 <code>{html.escape(path.name)}</code>\n\n🗂 Extrayendo archivos…", parse_mode=ParseMode.HTML)
                 files = await asyncio.to_thread(extract_archive, path, extract_dir)
-                await status.edit_text(f"✅ <b>Extracción completada</b>\n📁 {len(files)} archivo(s)\n\n📤 Preparando envío a Telegram…", parse_mode="html")
+                await status.edit_text(f"✅ <b>Extracción completada</b>\n📁 {len(files)} archivo(s)\n\n📤 Preparando envío a Telegram…", parse_mode=ParseMode.HTML)
             else:
                 files = [path]
                 await status.edit_text(
                     f"✅ <b>Descarga completada</b>\n🎬 <code>{html.escape(path.name)}</code>\n"
                     f"💾 <b>Tamaño:</b> {path.stat().st_size / 1024 / 1024:.1f} MB\n\n"
                     "📤 <b>Enviando a Telegram…</b>",
-                    parse_mode="html",
+                    parse_mode=ParseMode.HTML,
                 )
 
             for index, file_path in enumerate(files):
