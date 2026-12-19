@@ -995,6 +995,7 @@ async def link_handler(client, message):
                 future.add_done_callback(log_edit_result)
 
             async def send_with_stall_guard(coro):
+                upload_state["last_progress"] = time.monotonic()
                 task = asyncio.create_task(coro)
                 started = time.monotonic()
                 try:
