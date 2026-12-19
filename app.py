@@ -317,7 +317,7 @@ def download_mega_url(url, folder):
             info = mega.parse_url(url)
             if info.is_folder:
                 filesystem = await mega.get_public_filesystem(info.public_handle, info.public_key)
-                nodes = list(filesystem.files_from(info.selected_folder))
+                nodes = list(filesystem.files_from(info.selected_node))
                 if not nodes:
                     raise RuntimeError("La carpeta pública de MEGA está vacía o no contiene archivos.")
                 if len(nodes) > 100:
@@ -342,7 +342,7 @@ def download_mega_url(url, folder):
                 return paths[0]
 
             archive_path = Path(folder) / "mega_folder_download.zip"
-            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:
                 for path in paths:
                     archive.write(path, arcname=path.relative_to(folder))
             return archive_path
