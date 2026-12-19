@@ -10,6 +10,7 @@ import stat
 import subprocess
 import zipfile
 import tempfile
+import time
 from email.message import Message
 from html.parser import HTMLParser
 from pathlib import Path
@@ -382,29 +383,76 @@ def download_torrent(url, folder):
     elif not url.lower().startswith("magnet:?"):
         raise RuntimeError("Envía un enlace magnet o un archivo .torrent público.")
     async def run_download():
+        # Keep TorrentP's low-memory profile for Render's limited RAM, but
+        # monitor metadata, peer availability and payload progress explicitly.
         downloader = TorrentDownloader(source, folder, low_memory=True, stop_after_download=True)
         task = asyncio.create_task(downloader.start_download(download_speed=0, upload_speed=0))
         try:
-            # Wait for magnet metadata, then enforce the configured size cap
-            # before the peer-to-peer payload is downloaded.
+            metadata_started = time.monotonic()
             while downloader._downloader is None or downloader._downloader._file is None:
                 if task.done():
                     await task
-                await asyncio.sleep(0.5)
+                if time.monotonic() - metadata_started > 120:
+                    raise RuntimeError("El torrent no pudo obtener sus metadatos en 2 minutos. Comprueba que el magnet sea válido y que sus trackers respondan.")
+                await asyncio.sleep(1)
+
             torrent_handle = downloader._downloader._file
             while not torrent_handle.has_metadata():
                 if task.done():
                     await task
-                await asyncio.sleep(0.5)
-            wanted = int(torrent_handle.status().total_wanted)
+                if time.monotonic() - metadata_started > 120:
+                    raise RuntimeError("Los trackers no entregaron los metadatos del torrent en 2 minutos.")
+                await asyncio.sleep(1)
+
+            initial_status = torrent_handle.status()
+            wanted = int(getattr(initial_status, "total_wanted", 0) or 0)
             if wanted > MAX_DOWNLOAD_BYTES:
-                downloader.stop_download()
-                task.cancel()
                 raise RuntimeError(f"El torrent supera el límite de {MAX_FILE_SIZE_MB} MB.")
+
+            log.info(
+                "Torrent metadata ready: size=%s bytes, peers=%s",
+                wanted,
+                int(getattr(initial_status, "num_peers", 0) or 0),
+            )
+            download_started = time.monotonic()
+            last_progress_at = download_started
+            last_log_at = 0
+            last_done = -1
+
+            while not task.done():
+                now = time.monotonic()
+                current = torrent_handle.status()
+                done = int(getattr(current, "total_wanted_done", 0) or 0)
+                peers = int(getattr(current, "num_peers", 0) or 0)
+                rate = int(getattr(current, "download_rate", 0) or 0)
+
+                if done > last_done:
+                    last_done = done
+                    last_progress_at = now
+
+                if now - last_log_at >= 30:
+                    log.info(
+                        "Torrent progress: %s/%s bytes, peers=%s, download_rate=%s B/s",
+                        done, wanted, peers, rate,
+                    )
+                    last_log_at = now
+
+                if now - download_started > 3600:
+                    raise RuntimeError("El torrent superó el límite de espera de 60 minutos.")
+                if now - last_progress_at > 240:
+                    if peers == 0:
+                        raise RuntimeError("No se encontraron peers activos durante 4 minutos. El torrent puede no tener fuentes disponibles o Render no logra conectarse a ellas.")
+                    raise RuntimeError("Hay peers conectados, pero no llegan datos desde hace 4 minutos. Prueba con otro magnet o un torrent con más fuentes.")
+
+                await asyncio.sleep(5)
+
             await task
         finally:
             if downloader._session:
                 downloader.stop_download()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
     try:
         asyncio.run(run_download())
     except RuntimeError:
@@ -450,16 +498,32 @@ def resolve_ext_torrent_url(url):
             allow_redirects=True,
         )
         response.raise_for_status()
-        final = urlparse(response.url)
-        if (final.hostname or "").lower().rstrip(".") not in {"ext.to", "www.ext.to"}:
-            raise RuntimeError("EXT redirigió a un dominio inesperado.")
-        if "text/html" not in response.headers.get("Content-Type", "").lower():
-            raise RuntimeError("EXT no devolvió una página HTML.")
-    except requests.RequestException as exc:
-        log.warning("No se pudo abrir la ficha de EXT: %s", exc)
+    except requests.HTTPError as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code == 403:
+            raise RuntimeError(
+                "EXT rechazó el acceso desde Render (HTTP 403). No se puede abrir esa ficha automáticamente. "
+                "Abre EXT en tu navegador y envía al bot el enlace magnet:?… o el enlace directo al archivo .torrent."
+            ) from exc
+        if status_code == 429:
+            raise RuntimeError(
+                "EXT está limitando temporalmente las solicitudes (HTTP 429). "
+                "Abre la ficha en tu navegador y envía el magnet o el .torrent directamente."
+            ) from exc
         raise RuntimeError(
-            "No se pudo abrir la página de EXT desde Render. Puede estar temporalmente inaccesible o exigir verificación del navegador."
+            f"EXT no permitió abrir la página (HTTP {status_code or 'desconocido'}). "
+            "Envía el magnet o el .torrent directamente."
         ) from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            "No se pudo conectar con EXT desde Render. Abre la ficha en tu navegador y envía el magnet o el .torrent directamente."
+        ) from exc
+
+    final = urlparse(response.url)
+    if (final.hostname or "").lower().rstrip(".") not in {"ext.to", "www.ext.to"}:
+        raise RuntimeError("EXT redirigió a un dominio inesperado.")
+    if "text/html" not in response.headers.get("Content-Type", "").lower():
+        raise RuntimeError("EXT no devolvió una página HTML.")
 
     from bs4 import BeautifulSoup
     soup = BeautifulSoup(response.text, "html.parser")
@@ -497,7 +561,6 @@ def resolve_ext_torrent_url(url):
         "Abrí la ficha de EXT, pero no encontré un enlace magnet ni un archivo .torrent público. "
         "Si EXT exige verificación o bloquea el acceso automático, el bot no intentará saltarse esa protección."
     )
-
 
 def download_url(url, folder):
     validate_public_url(url)
