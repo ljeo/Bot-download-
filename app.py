@@ -293,6 +293,69 @@ def download_okru_url(url, folder):
         raise RuntimeError("No se pudo descargar ese vídeo de OK.ru. Comprueba que sea público y que no requiera iniciar sesión o una región permitida.") from exc
 
 
+def is_mega_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host == "mega.nz" or host.endswith(".mega.nz") or host == "mega.co.nz" or host.endswith(".mega.co.nz")
+
+
+def download_mega_url(url, folder):
+    """Download a public MEGA file or folder without requiring user credentials."""
+    if not is_mega_url(url):
+        raise RuntimeError("Envía un enlace público válido de MEGA.nz.")
+
+    async def download():
+        try:
+            from mega.client import MegaNzClient
+        except ImportError as exc:
+            raise RuntimeError("Falta la biblioteca de descarga de MEGA en el servidor.") from exc
+
+        async with MegaNzClient() as mega:
+            # MEGA's public-link API requires a client session; an anonymous
+            # temporary account avoids storing or requesting user credentials.
+            await mega.login()
+            info = mega.parse_url(url)
+            if info.is_folder:
+                filesystem = await mega.get_public_filesystem(info.public_handle, info.public_key)
+                nodes = list(filesystem.files_from(info.selected_folder))
+                if not nodes:
+                    raise RuntimeError("La carpeta pública de MEGA está vacía o no contiene archivos.")
+                if len(nodes) > 100:
+                    raise RuntimeError("La carpeta contiene más de 100 archivos; divídela en carpetas más pequeñas.")
+                total_size = sum(int(node.size or 0) for node in nodes)
+                if total_size > MAX_DOWNLOAD_BYTES:
+                    raise RuntimeError(f"La carpeta supera el límite de descarga de {MAX_FILE_SIZE_MB} MB.")
+            else:
+                file_info = await mega.get_public_file_info(info.public_handle, info.public_key)
+                if int(file_info.size) > MAX_DOWNLOAD_BYTES:
+                    raise RuntimeError(f"El archivo supera el límite de descarga de {MAX_FILE_SIZE_MB} MB.")
+
+            results = await mega.download_url(url, folder)
+            if results.fails:
+                first_error = next(iter(results.fails.values()))
+                raise RuntimeError(f"MEGA no pudo descargar uno o más archivos: {first_error}")
+            paths = [Path(path) for path in results.success.values()]
+            if not paths:
+                raise RuntimeError("MEGA no devolvió ningún archivo descargado.")
+
+            if not info.is_folder or len(paths) == 1:
+                return paths[0]
+
+            archive_path = Path(folder) / "mega_folder_download.zip"
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for path in paths:
+                    archive.write(path, arcname=path.relative_to(folder))
+            return archive_path
+
+    try:
+        return asyncio.run(download())
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        log.exception("Falló la descarga desde MEGA")
+        raise RuntimeError("No se pudo descargar el enlace de MEGA. Comprueba que sea público, válido y que no requiera contraseña o acceso privado.") from exc
+
+
 def download_url(url, folder):
     validate_public_url(url)
     host = (urlparse(url).hostname or "").lower()
@@ -525,7 +588,9 @@ async def link_handler(client, message):
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
-            if is_okru_url(url):
+            if is_mega_url(url):
+                path = await asyncio.to_thread(download_mega_url, url, folder)
+            elif is_okru_url(url):
                 path = await asyncio.to_thread(download_okru_url, url, folder)
             else:
                 path = await asyncio.to_thread(download_url, url, folder)
