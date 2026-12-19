@@ -978,10 +978,10 @@ async def link_handler(client, message):
                             return f"{amount:.1f} {unit}"
                         amount /= 1024
                 text_out = (
-                    "📤 <b>Enviando a Telegram</b>\\n━━━━━━━━━━━━━━━━━━\\n"
-                    f"📁 <b>Archivo:</b> {file_index}/{file_count}\\n"
-                    f"🎞 <code>{html.escape(filename)}</code>\\n"
-                    f"📊 <b>Progreso:</b> {percent:.1f}%\\n"
+                    "📤 <b>Enviando a Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
+                    f"📁 <b>Archivo:</b> {file_index}/{file_count}\n"
+                    f"🎞 <code>{html.escape(filename)}</code>\n"
+                    f"📊 <b>Progreso:</b> {percent:.1f}%\n"
                     f"📤 <b>Enviado:</b> {human_size(current)} / {human_size(total)}"
                 )
                 future = asyncio.run_coroutine_threadsafe(
@@ -1072,7 +1072,7 @@ async def archive_message_handler(client, message):
         return
 
     status = await message.reply_text(
-        "📥 <b>Archivo recibido</b>\\n━━━━━━━━━━━━━━━━━━\\n⬇️ Descargando el comprimido…",
+        "📥 <b>Archivo recibido</b>\n━━━━━━━━━━━━━━━━━━\n⬇️ Descargando el comprimido…",
         parse_mode=ParseMode.HTML,
     )
     try:
@@ -1085,7 +1085,7 @@ async def archive_message_handler(client, message):
             if not downloaded or not archive_path.is_file():
                 raise RuntimeError("Telegram no entregó el archivo completo.")
             await status.edit_text(
-                "🗂 <b>Extrayendo archivo</b>\\n━━━━━━━━━━━━━━━━━━\\n"
+                "🗂 <b>Extrayendo archivo</b>\n━━━━━━━━━━━━━━━━━━\n"
                 f"📦 <code>{html.escape(filename)}</code>",
                 parse_mode=ParseMode.HTML,
             )
@@ -1099,7 +1099,7 @@ async def archive_message_handler(client, message):
             if not extracted:
                 raise RuntimeError("El comprimido no contiene archivos para devolver.")
             await status.edit_text(
-                f"✅ <b>Extracción completada</b>\\n📁 {len(extracted)} archivo(s)\\n"
+                f"✅ <b>Extracción completada</b>\n📁 {len(extracted)} archivo(s)\n"
                 "📤 Enviando los archivos…",
                 parse_mode=ParseMode.HTML,
             )
