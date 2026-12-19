@@ -425,6 +425,80 @@ def download_torrent(url, folder):
             archive.write(item, arcname=item.relative_to(folder))
     return archive_path
 
+
+def is_ext_page_url(url):
+    """Recognize EXT catalogue/detail pages, excluding direct .torrent files."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in {"ext.to", "www.ext.to"} and not parsed.path.lower().endswith(".torrent")
+
+
+def resolve_ext_torrent_url(url):
+    """Extract a public magnet or direct .torrent URL from an EXT page.
+
+    Does not log in, solve CAPTCHAs, or bypass anti-bot protections.
+    """
+    parsed = validate_public_url(url)
+    if (parsed.hostname or "").lower().rstrip(".") not in {"ext.to", "www.ext.to"}:
+        raise RuntimeError("Solo se pueden procesar páginas públicas de EXT.")
+
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+            timeout=(20, 45),
+            allow_redirects=True,
+        )
+        response.raise_for_status()
+        final = urlparse(response.url)
+        if (final.hostname or "").lower().rstrip(".") not in {"ext.to", "www.ext.to"}:
+            raise RuntimeError("EXT redirigió a un dominio inesperado.")
+        if "text/html" not in response.headers.get("Content-Type", "").lower():
+            raise RuntimeError("EXT no devolvió una página HTML.")
+    except requests.RequestException as exc:
+        log.warning("No se pudo abrir la ficha de EXT: %s", exc)
+        raise RuntimeError(
+            "No se pudo abrir la página de EXT desde Render. Puede estar temporalmente inaccesible o exigir verificación del navegador."
+        ) from exc
+
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    # Prefer explicit magnet/torrent links in anchors and data attributes.
+    for element in soup.find_all(True):
+        values = []
+        if element.name == "a":
+            values.append(element.get("href", ""))
+        for attr in ("data-magnet", "data-href", "data-url", "data-download"):
+            values.append(element.get(attr, ""))
+        for raw in values:
+            candidate = html.unescape(str(raw or "").strip())
+            if candidate.lower().startswith("magnet:?"):
+                return candidate
+            if candidate:
+                absolute = urljoin(response.url, candidate)
+                target = urlparse(absolute)
+                if target.scheme in {"http", "https"} and target.path.lower().endswith(".torrent"):
+                    validate_public_url(absolute)
+                    return absolute
+
+    # Some pages embed these links in JSON or script text.
+    page_text = html.unescape(response.text)
+    magnet_match = re.search(r"magnet:\?[^\s\"'<>]+", page_text, re.IGNORECASE)
+    if magnet_match:
+        return magnet_match.group(0).rstrip(",;)")
+    torrent_match = re.search(r"https?://[^\s\"'<>]+?\.torrent(?:\?[^\s\"'<>]*)?", page_text, re.IGNORECASE)
+    if torrent_match:
+        direct = torrent_match.group(0).rstrip(",;)")
+        validate_public_url(direct)
+        return direct
+
+    raise RuntimeError(
+        "Abrí la ficha de EXT, pero no encontré un enlace magnet ni un archivo .torrent público. "
+        "Si EXT exige verificación o bloquea el acceso automático, el bot no intentará saltarse esa protección."
+    )
+
+
 def download_url(url, folder):
     validate_public_url(url)
     host = (urlparse(url).hostname or "").lower()
@@ -663,7 +737,12 @@ async def link_handler(client, message):
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
         with tempfile.TemporaryDirectory(prefix="bot-download-") as folder:
-            if is_torrent_url(url):
+            if is_ext_page_url(url):
+                await status.edit_text("🔎 <b>Analizando página de EXT</b>\n━━━━━━━━━━━━━━━━━━\n🧲 Buscando enlace magnet o archivo .torrent…", parse_mode=ParseMode.HTML)
+                torrent_url = await asyncio.to_thread(resolve_ext_torrent_url, url)
+                await status.edit_text("🧲 <b>Enlace torrent encontrado</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Conectando con las fuentes…", parse_mode=ParseMode.HTML)
+                path = await asyncio.to_thread(download_torrent, torrent_url, folder)
+            elif is_torrent_url(url):
                 await status.edit_text("🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes y descargando…", parse_mode=ParseMode.HTML)
                 path = await asyncio.to_thread(download_torrent, url, folder)
             elif is_mega_url(url):
