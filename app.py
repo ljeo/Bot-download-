@@ -9,6 +9,7 @@ import socket
 import stat
 import shutil
 import subprocess
+import threading
 import zipfile
 import tempfile
 import time
@@ -86,6 +87,10 @@ VIDEO_EXTENSIONS = {
 }
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
 
+# Serialize memory-intensive torrent and FFmpeg work on the 512 MiB Render plan.
+# This does not affect direct downloads such as MEGA or MediaFire.
+HEAVY_WORK_LOCK = threading.BoundedSemaphore(1)
+
 
 
 def get_video_metadata_and_thumbnail(video_path, folder):
@@ -119,7 +124,7 @@ def get_video_metadata_and_thumbnail(video_path, folder):
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-ss", str(seek), "-i", str(video_path),
-                "-frames:v", "1", "-vf", "scale=320:-2",
+                "-frames:v", "1", "-vf", "scale=320:-2", "-threads", "1",
                 "-q:v", "3", str(thumb_path),
             ],
             capture_output=True, text=True, timeout=45, check=True,
@@ -130,7 +135,7 @@ def get_video_metadata_and_thumbnail(video_path, folder):
         log.exception("No se pudieron preparar los metadatos o la miniatura del vídeo")
     return metadata
 
-def convert_video_to_mp4(video_path, folder, progress_callback=None):
+def _convert_video_to_mp4(video_path, folder, progress_callback=None):
     """Convert non-MP4 document videos to MP4 and report FFmpeg progress."""
     video_path = Path(video_path)
     output_path = Path(folder) / f"{video_path.stem}_converted.mp4"
@@ -148,7 +153,7 @@ def convert_video_to_mp4(video_path, folder, progress_callback=None):
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-i", str(video_path),
             "-map", "0:v:0", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
             str(output_path),
@@ -186,6 +191,17 @@ def convert_video_to_mp4(video_path, folder, progress_callback=None):
         output_path.unlink(missing_ok=True)
         log.exception("No se pudo convertir el vídeo documental a MP4")
         raise
+
+
+def convert_video_to_mp4(video_path, folder, progress_callback=None):
+    """Run one memory-intensive conversion at a time, shared with torrent work."""
+    log.info("Esperando turno de conversión FFmpeg")
+    with HEAVY_WORK_LOCK:
+        log_cgroup_memory("antes de conversión FFmpeg")
+        result = _convert_video_to_mp4(video_path, folder, progress_callback)
+        log_cgroup_memory("después de conversión FFmpeg")
+        return result
+
 
 def is_authorized(user_id):
     # Public bot: any real Telegram user may use download and archive features.
@@ -458,7 +474,7 @@ def is_torrent_url(url):
     )
 
 
-def download_torrent(url, folder, progress_callback=None):
+def _download_torrent(url, folder, progress_callback=None):
     from torrentp import TorrentDownloader
     source = url
     if url.lower().startswith(("http://", "https://")):
@@ -640,6 +656,17 @@ def download_torrent(url, folder, progress_callback=None):
         for item in files:
             archive.write(item, arcname=item.relative_to(folder))
     return archive_path
+
+
+
+def download_torrent(url, folder, progress_callback=None):
+    """Run one torrent session at a time and never overlap it with FFmpeg."""
+    log.info("Esperando turno de descarga torrent")
+    with HEAVY_WORK_LOCK:
+        log_cgroup_memory("antes de iniciar torrent")
+        result = _download_torrent(url, folder, progress_callback)
+        log_cgroup_memory("después de completar torrent")
+        return result
 
 
 def is_ext_page_url(url):
