@@ -1224,7 +1224,6 @@ async def archive_message_handler(client, message):
         try:
             with tempfile.TemporaryDirectory(prefix="bot-document-video-") as folder:
                 original_path = Path(folder) / filename
-                loop = asyncio.get_running_loop()
                 download_state = {"current": 0, "total": int(document.file_size or 0)}
                 last_download_edit = [0.0]
 
