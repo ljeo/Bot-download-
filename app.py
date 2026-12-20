@@ -485,7 +485,7 @@ def download_torrent(url, folder, progress_callback=None):
                 if now - last_progress_at > 240:
                     if peers == 0:
                         raise RuntimeError("No se encontraron fuentes activas durante 4 minutos, incluso después de reintentar los trackers. El torrent puede no tener seeders disponibles o la red de Render no logra conectarse.")
-                    raise RuntimeError("Los peers no han enviado datos durante 10 minutos, incluso después de reintentar los trackers. Prueba con otro magnet o un torrent con más fuentes.")
+                    raise RuntimeError("Hay peers conectados, pero no llegan datos desde hace 4 minutos. Prueba con otro magnet o un torrent con más fuentes.")
 
                 await asyncio.sleep(5)
 
