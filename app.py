@@ -98,6 +98,34 @@ def get_video_metadata_and_thumbnail(video_path, folder):
         log.exception("No se pudieron preparar los metadatos o la miniatura del vídeo")
     return metadata
 
+def convert_video_to_mp4(video_path, folder):
+    """Convert non-MP4 document videos to a Telegram-friendly MP4."""
+    video_path = Path(video_path)
+    output_path = Path(folder) / f"{video_path.stem}_converted.mp4"
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(video_path),
+                "-map", "0:v:0", "-map", "0:a?",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart", str(output_path),
+            ],
+            capture_output=True, text=True, timeout=1800, check=True,
+        )
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("FFmpeg no generó un MP4 válido.")
+        if output_path.stat().st_size > MAX_DOWNLOAD_BYTES:
+            output_path.unlink(missing_ok=True)
+            raise RuntimeError("El MP4 convertido supera el límite de tamaño configurado.")
+        return output_path
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        log.exception("No se pudo convertir el vídeo documental a MP4")
+        raise
+
+
 def is_authorized(user_id):
     # Public bot: any real Telegram user may use download and archive features.
     # Owner-only welcome configuration remains protected by is_owner().
@@ -438,6 +466,7 @@ def download_torrent(url, folder, progress_callback=None):
             last_progress_at = download_started
             last_log_at = 0
             last_done = -1
+            last_reannounce_at = download_started
 
             while True:
                 now = time.monotonic()
@@ -468,6 +497,24 @@ def download_torrent(url, folder, progress_callback=None):
                     last_done = done
                     last_progress_at = now
 
+                # Recover discovery using only the torrent's existing trackers
+                # and DHT; do not inject third-party trackers into the magnet.
+                if (peers == 0 or now - last_progress_at >= 60) and now - last_reannounce_at >= 90:
+                    try:
+                        force_reannounce = getattr(torrent_handle, "force_reannounce", None)
+                        if callable(force_reannounce):
+                            force_reannounce()
+                        force_dht_announce = getattr(torrent_handle, "force_dht_announce", None)
+                        if callable(force_dht_announce):
+                            force_dht_announce()
+                        log.info(
+                            "Torrent source discovery refreshed (peers=%s, downloaded=%s/%s)",
+                            peers, done, wanted,
+                        )
+                    except Exception:
+                        log.debug("Torrent reannounce was unavailable; keeping existing connections", exc_info=True)
+                    last_reannounce_at = now
+
                 report_progress("downloading", done, wanted, peers, rate)
 
                 if now - last_log_at >= 30:
@@ -482,10 +529,10 @@ def download_torrent(url, folder, progress_callback=None):
                 if now - download_started > 3600:
                     raise RuntimeError("El torrent superó el límite de espera de 60 minutos.")
 
-                if now - last_progress_at > 240:
+                if now - last_progress_at > 600:
                     if peers == 0:
-                        raise RuntimeError("No se encontraron fuentes activas durante 4 minutos. El torrent puede no tener seeders disponibles o la red de Render no logra conectarse.")
-                    raise RuntimeError("Hay peers conectados, pero no llegan datos desde hace 4 minutos. Prueba con otro magnet o un torrent con más fuentes.")
+                        raise RuntimeError("No se encontraron fuentes activas durante 10 minutos. El torrent puede no tener seeders disponibles o la red de Render no logra conectarse.")
+                    raise RuntimeError("Hay peers conectados, pero no llegan datos desde hace 10 minutos. Prueba con otro magnet o un torrent con más fuentes.")
 
                 await asyncio.sleep(5)
 
@@ -1121,8 +1168,64 @@ async def archive_message_handler(client, message):
         return
     filename = safe_name(document.file_name or "archive.bin")
     suffix = Path(filename).suffix.lower()
+    if suffix in VIDEO_EXTENSIONS:
+        if document.file_size and document.file_size > MAX_DOWNLOAD_BYTES:
+            await message.reply_text(f"El vídeo supera el límite de {MAX_FILE_SIZE_MB} MB.")
+            return
+        status = await message.reply_text(
+            "🎬 <b>Vídeo recibido como documento</b>\\n━━━━━━━━━━━━━━━━━━\\n⬇️ Descargando y preparando el vídeo…",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="bot-document-video-") as folder:
+                original_path = Path(folder) / filename
+                downloaded = await asyncio.wait_for(
+                    client.download_media(message, file_name=str(original_path)),
+                    timeout=1800,
+                )
+                if not downloaded or not original_path.is_file():
+                    raise RuntimeError("Telegram no entregó el vídeo completo.")
+                video_path = original_path
+                if suffix != ".mp4":
+                    await status.edit_text(
+                        "🎞 <b>Convirtiendo a MP4 compatible</b>\\n━━━━━━━━━━━━━━━━━━\\n⏳ Esto puede tardar según el tamaño y la duración.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    video_path = await asyncio.wait_for(
+                        asyncio.to_thread(convert_video_to_mp4, original_path, folder),
+                        timeout=1860,
+                    )
+                if video_path.stat().st_size > MAX_TELEGRAM_VIDEO_BYTES:
+                    raise RuntimeError("El vídeo supera el límite de subida a Telegram (aprox. 2 GB).")
+                metadata = await asyncio.to_thread(
+                    get_video_metadata_and_thumbnail, video_path, folder
+                )
+                send_options = {
+                    "caption": html.escape(message.caption or Path(filename).stem),
+                    "supports_streaming": True,
+                }
+                if metadata["duration"] > 0:
+                    send_options["duration"] = metadata["duration"]
+                if metadata["width"] > 0 and metadata["height"] > 0:
+                    send_options["width"] = metadata["width"]
+                    send_options["height"] = metadata["height"]
+                if metadata["thumb"]:
+                    send_options["thumb"] = metadata["thumb"]
+                await status.edit_text("📤 <b>Enviando como vídeo a Telegram…</b>", parse_mode=ParseMode.HTML)
+                await asyncio.wait_for(
+                    client.send_video(message.chat.id, str(video_path), **send_options),
+                    timeout=3600,
+                )
+            await status.edit_text("✅ <b>Listo.</b> El documento se envió como vídeo.", parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            log.exception("Falló la conversión o el envío de un vídeo recibido como documento")
+            await status.edit_text(
+                f"❌ No se pudo convertir/enviar como vídeo: {html.escape(str(exc)[:500])}",
+                parse_mode=ParseMode.HTML,
+            )
+        return
     if suffix not in {".rar", ".zip"}:
-        await message.reply_text("Por ahora puedo extraer archivos .rar y .zip enviados como documento.")
+        await message.reply_text("Envía un vídeo, un archivo .rar o .zip para procesarlo.")
         return
     if document.file_size and document.file_size > MAX_DOWNLOAD_BYTES:
         await message.reply_text(f"El comprimido supera el límite de {MAX_FILE_SIZE_MB} MB.")
