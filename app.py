@@ -457,7 +457,8 @@ def download_okru_url(url, folder, quality="best"):
                 raise RuntimeError(f"El vídeo supera el límite de {MAX_FILE_SIZE_MB} MB.")
             return result
     except RuntimeError:
-        raise    except Exception as exc:
+        raise
+    except Exception as exc:
         log.exception("Falló la extracción de OK.ru")
         raise RuntimeError("No se pudo descargar ese vídeo de OK.ru. Comprueba que sea público y que no requiera iniciar sesión o una región permitida.") from exc
 
