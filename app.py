@@ -39,14 +39,6 @@ async def safe_edit_text(message, text, *args, **kwargs):
     except MessageNotModified:
         return None
 
-
-async def safe_edit_text(message, text, *args, **kwargs):
-    """Ignore Telegram's harmless duplicate-edit response; propagate real errors."""
-    try:
-        return await message.edit_text(text, *args, **kwargs)
-    except MessageNotModified:
-        return None
-
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "").strip()
