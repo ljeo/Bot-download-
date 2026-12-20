@@ -39,6 +39,14 @@ async def safe_edit_text(message, text, *args, **kwargs):
     except MessageNotModified:
         return None
 
+
+async def safe_edit_text(message, text, *args, **kwargs):
+    """Ignore Telegram's harmless duplicate-edit response; propagate real errors."""
+    try:
+        return await message.edit_text(text, *args, **kwargs)
+    except MessageNotModified:
+        return None
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -205,7 +213,8 @@ def validate_public_url(url):
     host = parsed.hostname.lower().rstrip(".")
     if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
         raise RuntimeError("El enlace apunta a un destino local no permitido.")
-    try:        addresses = {ip_address(item[4][0]) for item in socket.getaddrinfo(host, None)}
+    try:
+        addresses = {ip_address(item[4][0]) for item in socket.getaddrinfo(host, None)}
     except socket.gaierror as exc:
         raise RuntimeError("No se pudo resolver el servidor del enlace.") from exc
     if not addresses or any(
@@ -802,7 +811,8 @@ def extract_archive(archive_path, destination):
                             raise RuntimeError("Tamaño inesperado dentro del ZIP.")
                         output.write(chunk)
                 if written != info.file_size:
-                    raise RuntimeError("Un archivo del ZIP está incompleto.")                extracted.append(target)
+                    raise RuntimeError("Un archivo del ZIP está incompleto.")
+                extracted.append(target)
         finally:
             archive.close()
 
@@ -1200,7 +1210,8 @@ async def link_handler(client, message):
     except Exception as exc:
         log.exception("Falló la descarga o el envío")
         detail = str(exc)
-        if isinstance(exc, RPCError):            detail = "Telegram rechazó el archivo o no pudo completar la subida."
+        if isinstance(exc, RPCError):
+            detail = "Telegram rechazó el archivo o no pudo completar la subida."
         await safe_edit_text(status, f"No se pudo completar la operación: {detail[:700]}")
 
 
@@ -1469,4 +1480,3 @@ async def run():
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
