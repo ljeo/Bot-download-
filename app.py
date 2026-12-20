@@ -796,6 +796,12 @@ async def start_handler(client, message):
     config = load_welcome_config()
     welcome_text = (config.get("text") or
                     "¡Hola! Bienvenido/a. Envíame un enlace público para descargarlo.")
+    user = message.from_user
+    if user:
+        # {username} is replaced in custom/default welcome text. If the
+        # Telegram account has no public username, use the profile name.
+        username = f"@{user.username}" if user.username else (user.first_name or "usuario")
+        welcome_text = welcome_text.replace("{username}", username)
     media_id = config.get("file_id")
     media_type = config.get("type")
     if media_id and media_type == "photo":
