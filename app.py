@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from ipaddress import ip_address
 
 import requests
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction, ParseMode
 from pyrogram.errors import FloodWait, RPCError
@@ -1169,6 +1169,22 @@ async def archive_message_handler(client, message):
         await status.edit_text(f"❌ No se pudo extraer el archivo: {html.escape(str(exc)[:600])}", parse_mode=ParseMode.HTML)
 
 
+async def keep_service_awake():
+    """Periodically request the public health endpoint to reduce Render Free idle spin-down."""
+    url = os.getenv("KEEPALIVE_URL", "https://bot-download-336z.onrender.com/").strip()
+    interval = max(300, int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "600")))
+    timeout = ClientTimeout(total=30)
+    await asyncio.sleep(60)
+    async with ClientSession(timeout=timeout) as session:
+        while True:
+            try:
+                async with session.get(url, allow_redirects=True) as response:
+                    log.info("Keep-alive request to %s returned HTTP %s", url, response.status)
+            except Exception:
+                log.exception("Keep-alive request failed")
+            await asyncio.sleep(interval)
+
+
 async def health(request):
     return web.Response(text="Bot Download Pyrogram activo")
 
@@ -1228,9 +1244,12 @@ async def run():
             await asyncio.sleep(wait_seconds)
     await site.start()
     log.info("Bot Pyrogram iniciado; comprobación web en el puerto %s", PORT)
+    keepalive_task = asyncio.create_task(keep_service_awake())
     try:
         await asyncio.Event().wait()
     finally:
+        keepalive_task.cancel()
+        await asyncio.gather(keepalive_task, return_exceptions=True)
         await runner.cleanup()
         await bot.stop()
 
