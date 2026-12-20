@@ -98,33 +98,62 @@ def get_video_metadata_and_thumbnail(video_path, folder):
         log.exception("No se pudieron preparar los metadatos o la miniatura del vídeo")
     return metadata
 
-def convert_video_to_mp4(video_path, folder):
-    """Convert non-MP4 document videos to a Telegram-friendly MP4."""
+def convert_video_to_mp4(video_path, folder, progress_callback=None):
+    """Convert non-MP4 document videos to MP4 and report FFmpeg progress."""
     video_path = Path(video_path)
     output_path = Path(folder) / f"{video_path.stem}_converted.mp4"
+    process = None
     try:
-        subprocess.run(
+        probe = subprocess.run(
             [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(video_path),
-                "-map", "0:v:0", "-map", "0:a?",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart", str(output_path),
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(video_path),
             ],
-            capture_output=True, text=True, timeout=1800, check=True,
+            capture_output=True, text=True, timeout=30, check=True,
         )
+        duration = max(0.0, float((probe.stdout or "0").strip() or 0))
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(video_path),
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
+            str(output_path),
+        ]
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+        last_report = 0.0
+        for line in process.stdout:
+            if line.startswith("out_time_ms=") and progress_callback:
+                try:
+                    elapsed = int(line.split("=", 1)[1].strip()) / 1_000_000
+                    now = time.monotonic()
+                    if now - last_report >= 2:
+                        percent = min(99.9, elapsed * 100.0 / duration) if duration else 0.0
+                        progress_callback(percent, elapsed, duration)
+                        last_report = now
+                except (ValueError, TypeError):
+                    pass
+        return_code = process.wait(timeout=1800)
+        if return_code != 0:
+            raise RuntimeError(f"FFmpeg terminó con código {return_code}. El vídeo puede usar un códec no compatible.")
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg no generó un MP4 válido.")
         if output_path.stat().st_size > MAX_DOWNLOAD_BYTES:
-            output_path.unlink(missing_ok=True)
             raise RuntimeError("El MP4 convertido supera el límite de tamaño configurado.")
+        if progress_callback:
+            progress_callback(100.0, duration, duration)
         return output_path
     except Exception:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait()
         output_path.unlink(missing_ok=True)
         log.exception("No se pudo convertir el vídeo documental a MP4")
         raise
-
 
 def is_authorized(user_id):
     # Public bot: any real Telegram user may use download and archive features.
@@ -414,12 +443,13 @@ def download_torrent(url, folder, progress_callback=None):
     elif not url.lower().startswith("magnet:?"):
         raise RuntimeError("Envía un enlace magnet, un hash de 40 caracteres o un archivo .torrent público.")
 
-    def report_progress(phase, downloaded=0, total=0, peers=0, rate=0):
+    def report_progress(phase, downloaded=0, total=0, peers=0, rate=0, elapsed=None):
         if progress_callback:
             try:
                 progress_callback({
                     "phase": phase, "downloaded": downloaded, "total": total,
                     "peers": peers, "rate": rate,
+                    "elapsed": int(elapsed) if elapsed is not None else 0,
                 })
             except Exception:
                 log.exception("No se pudo actualizar el progreso del torrent")
@@ -435,17 +465,28 @@ def download_torrent(url, folder, progress_callback=None):
             while downloader._downloader is None or downloader._downloader._file is None:
                 if task.done():
                     await task
-                if time.monotonic() - metadata_started > 120:
+                    raise RuntimeError("El motor torrent terminó antes de crear la conexión. Comprueba el magnet y sus fuentes.")
+                elapsed = int(time.monotonic() - metadata_started)
+                report_progress("metadata", peers=0, elapsed=elapsed)
+                if elapsed > 120:
                     raise RuntimeError("El torrent no pudo obtener sus metadatos en 2 minutos. Comprueba que el magnet sea válido y que sus trackers respondan.")
-                await asyncio.sleep(1)
+                await asyncio.sleep(2)
 
             torrent_handle = downloader._downloader._file
             while not torrent_handle.has_metadata():
                 if task.done():
                     await task
-                if time.monotonic() - metadata_started > 120:
+                    raise RuntimeError("El motor torrent terminó sin recibir los metadatos.")
+                elapsed = int(time.monotonic() - metadata_started)
+                peers = 0
+                try:
+                    peers = int(getattr(torrent_handle.status(), "num_peers", 0) or 0)
+                except Exception:
+                    pass
+                report_progress("metadata", peers=peers, elapsed=elapsed)
+                if elapsed > 120:
                     raise RuntimeError("Los trackers no entregaron los metadatos del torrent en 2 minutos.")
-                await asyncio.sleep(1)
+                await asyncio.sleep(2)
 
             initial_status = torrent_handle.status()
             wanted = int(getattr(initial_status, "total_wanted", 0) or 0)
@@ -940,14 +981,18 @@ async def link_handler(client, message):
 
             def torrent_progress(info):
                 now = time.monotonic()
-                if info.get("phase") == "downloading" and now - last_status_edit[0] < 10:
+                if now - last_status_edit[0] < 5:
                     return
                 last_status_edit[0] = now
                 phase = info.get("phase")
                 if phase == "metadata":
+                    elapsed = int(info.get("elapsed", 0) or 0)
+                    peers = int(info.get("peers", 0) or 0)
                     text_out = (
-                        "🧲 <b>Torrent conectado</b>\n━━━━━━━━━━━━━━━━━━\n"
-                        "🔎 Obteniendo información y buscando fuentes…"
+                        "🧲 <b>Buscando metadatos del torrent</b>\n━━━━━━━━━━━━━━━━━━\n"
+                        f"🌐 <b>Peers detectados:</b> {peers}\n"
+                        f"⏱ <b>Tiempo buscando:</b> {elapsed // 60:02d}:{elapsed % 60:02d}\n"
+                        "🔎 Esperando información del torrent…"
                     )
                 elif phase == "complete":
                     text_out = (
@@ -1173,28 +1218,85 @@ async def archive_message_handler(client, message):
             await message.reply_text(f"El vídeo supera el límite de {MAX_FILE_SIZE_MB} MB.")
             return
         status = await message.reply_text(
-            "🎬 <b>Vídeo recibido como documento</b>\\n━━━━━━━━━━━━━━━━━━\\n⬇️ Descargando y preparando el vídeo…",
+            "🎬 <b>Vídeo recibido como documento</b>\n━━━━━━━━━━━━━━━━━━\n⬇️ Preparando descarga…",
             parse_mode=ParseMode.HTML,
         )
         try:
             with tempfile.TemporaryDirectory(prefix="bot-document-video-") as folder:
                 original_path = Path(folder) / filename
-                downloaded = await asyncio.wait_for(
-                    client.download_media(message, file_name=str(original_path)),
-                    timeout=1800,
+                loop = asyncio.get_running_loop()
+                download_state = {"current": 0, "total": int(document.file_size or 0)}
+                last_download_edit = [0.0]
+
+                def document_download_progress(current, total, *_):
+                    download_state["current"] = int(current or 0)
+                    download_state["total"] = int(total or download_state["total"] or 0)
+
+                download_task = asyncio.create_task(
+                    client.download_media(
+                        message, file_name=str(original_path),
+                        progress=document_download_progress,
+                    )
                 )
+                download_started = time.monotonic()
+                while not download_task.done():
+                    await asyncio.sleep(2)
+                    now = time.monotonic()
+                    if now - download_started > 1800:
+                        download_task.cancel()
+                        raise RuntimeError("La descarga del vídeo superó el límite de 30 minutos.")
+                    if now - last_download_edit[0] >= 5:
+                        current = download_state["current"]
+                        total = download_state["total"]
+                        percent = min(100.0, current * 100.0 / total) if total else 0.0
+                        await status.edit_text(
+                            "⬇️ <b>Descargando vídeo desde Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
+                            f"📊 <b>Progreso:</b> {percent:.1f}%\n"
+                            f"📥 <b>Descargado:</b> {current / 1024 / 1024:.1f} / {total / 1024 / 1024:.1f} MB",
+                            parse_mode=ParseMode.HTML,
+                        )
+                        last_download_edit[0] = now
+                downloaded = await download_task
                 if not downloaded or not original_path.is_file():
                     raise RuntimeError("Telegram no entregó el vídeo completo.")
                 video_path = original_path
                 if suffix != ".mp4":
+                    convert_state = {"percent": 0.0, "elapsed": 0.0, "duration": 0.0}
+                    last_convert_edit = [0.0]
+
+                    def conversion_progress(percent, elapsed, duration):
+                        convert_state.update({
+                            "percent": float(percent or 0),
+                            "elapsed": float(elapsed or 0),
+                            "duration": float(duration or 0),
+                        })
+
                     await status.edit_text(
-                        "🎞 <b>Convirtiendo a MP4 compatible</b>\\n━━━━━━━━━━━━━━━━━━\\n⏳ Esto puede tardar según el tamaño y la duración.",
+                        "🎞 <b>Convirtiendo vídeo a MP4</b>\n━━━━━━━━━━━━━━━━━━\n📊 Progreso: 0.0%",
                         parse_mode=ParseMode.HTML,
                     )
-                    video_path = await asyncio.wait_for(
-                        asyncio.to_thread(convert_video_to_mp4, original_path, folder),
-                        timeout=1860,
-                    )
+                    conversion_task = asyncio.create_task(asyncio.to_thread(
+                        convert_video_to_mp4, original_path, folder, conversion_progress
+                    ))
+                    conversion_started = time.monotonic()
+                    while not conversion_task.done():
+                        await asyncio.sleep(2)
+                        now = time.monotonic()
+                        if now - conversion_started > 1860:
+                            raise RuntimeError("La conversión superó el límite de 31 minutos.")
+                        if now - last_convert_edit[0] >= 5:
+                            state = convert_state
+                            elapsed = int(state["elapsed"])
+                            duration = int(state["duration"])
+                            await status.edit_text(
+                                "🎞 <b>Convirtiendo vídeo a MP4</b>\n━━━━━━━━━━━━━━━━━━\n"
+                                f"📊 <b>Progreso:</b> {state['percent']:.1f}%\n"
+                                f"⏱ <b>Tiempo:</b> {elapsed // 60:02d}:{elapsed % 60:02d}"
+                                + (f" / {duration // 60:02d}:{duration % 60:02d}" if duration else ""),
+                                parse_mode=ParseMode.HTML,
+                            )
+                            last_convert_edit[0] = now
+                    video_path = await conversion_task
                 if video_path.stat().st_size > MAX_TELEGRAM_VIDEO_BYTES:
                     raise RuntimeError("El vídeo supera el límite de subida a Telegram (aprox. 2 GB).")
                 metadata = await asyncio.to_thread(
