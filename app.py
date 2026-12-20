@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from ipaddress import ip_address
 
 import requests
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction, ParseMode
 from pyrogram.errors import FloodWait, RPCError
@@ -1173,9 +1173,9 @@ async def keep_service_awake():
     """Periodically request the public health endpoint to reduce Render Free idle spin-down."""
     url = os.getenv("KEEPALIVE_URL", "https://bot-download-336z.onrender.com/").strip()
     interval = max(300, int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "600")))
-    timeout = __import__("aiohttp").ClientTimeout(total=30)
+    timeout = ClientTimeout(total=30)
     await asyncio.sleep(60)
-    async with __import__("aiohttp").ClientSession(timeout=timeout) as session:
+    async with ClientSession(timeout=timeout) as session:
         while True:
             try:
                 async with session.get(url, allow_redirects=True) as response:
