@@ -22,7 +22,7 @@ import requests
 from aiohttp import ClientSession, ClientTimeout, web
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction, ParseMode
-from pyrogram.errors import FloodWait, RPCError
+from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.handlers import MessageHandler
 
 logging.basicConfig(
@@ -30,6 +30,14 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("bot-download")
+
+
+async def safe_edit_text(message, text, *args, **kwargs):
+    """Ignore Telegram's harmless duplicate-edit response; propagate real errors."""
+    try:
+        return await message.edit_text(text, *args, **kwargs)
+    except MessageNotModified:
+        return None
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = int(os.getenv("API_ID", "0"))
@@ -197,8 +205,7 @@ def validate_public_url(url):
     host = parsed.hostname.lower().rstrip(".")
     if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
         raise RuntimeError("El enlace apunta a un destino local no permitido.")
-    try:
-        addresses = {ip_address(item[4][0]) for item in socket.getaddrinfo(host, None)}
+    try:        addresses = {ip_address(item[4][0]) for item in socket.getaddrinfo(host, None)}
     except socket.gaierror as exc:
         raise RuntimeError("No se pudo resolver el servidor del enlace.") from exc
     if not addresses or any(
@@ -397,8 +404,7 @@ def download_mega_url(url, folder):
                 first_error = next(iter(results.fails.values()))
                 raise RuntimeError(f"MEGA no pudo descargar uno o más archivos: {first_error}")
             paths = [Path(path) for path in results.success.values()]
-            if not paths:
-                raise RuntimeError("MEGA no devolvió ningún archivo descargado.")
+            if not paths:                raise RuntimeError("MEGA no devolvió ningún archivo descargado.")
 
             if not info.is_folder or len(paths) == 1:
                 return paths[0]
@@ -597,8 +603,7 @@ def download_torrent(url, folder, progress_callback=None):
         log.exception("Falló la descarga torrent")
         raise RuntimeError("No se pudo completar el torrent. Comprueba que tenga fuentes activas y que el enlace sea válido.") from exc
     files = [p for p in Path(folder).rglob("*") if p.is_file() and p.suffix.lower() != ".torrent"]
-    if not files:
-        raise RuntimeError("El torrent terminó sin archivos descargados.")
+    if not files:        raise RuntimeError("El torrent terminó sin archivos descargados.")
     if len(files) > 100 or sum(p.stat().st_size for p in files) > MAX_DOWNLOAD_BYTES:
         raise RuntimeError("El contenido torrent supera los límites de tamaño o cantidad de archivos.")
     if len(files) == 1:
@@ -797,8 +802,7 @@ def extract_archive(archive_path, destination):
                             raise RuntimeError("Tamaño inesperado dentro del ZIP.")
                         output.write(chunk)
                 if written != info.file_size:
-                    raise RuntimeError("Un archivo del ZIP está incompleto.")
-                extracted.append(target)
+                    raise RuntimeError("Un archivo del ZIP está incompleto.")                extracted.append(target)
         finally:
             archive.close()
 
@@ -997,8 +1001,7 @@ async def link_handler(client, message):
                 elif phase == "complete":
                     text_out = (
                         "✅ <b>Descarga torrent completada</b>\n━━━━━━━━━━━━━━━━━━\n"
-                        "📦 Preparando archivos y comprobando comprimidos…"
-                    )
+                        "📦 Preparando archivos y comprobando comprimidos…"                    )
                 else:
                     downloaded = int(info.get("downloaded", 0) or 0)
                     total = int(info.get("total", 0) or 0)
@@ -1030,18 +1033,18 @@ async def link_handler(client, message):
                 future.add_done_callback(log_edit_result)
 
             if is_ext_page_url(url):
-                await status.edit_text(
+                await safe_edit_text(status, 
                     "🔎 <b>Analizando página de EXT</b>\n━━━━━━━━━━━━━━━━━━\n🧲 Buscando enlace magnet o archivo .torrent…",
                     parse_mode=ParseMode.HTML,
                 )
                 torrent_url = await asyncio.to_thread(resolve_ext_torrent_url, url)
-                await status.edit_text(
+                await safe_edit_text(status, 
                     "🧲 <b>Enlace torrent encontrado</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Conectando con las fuentes…",
                     parse_mode=ParseMode.HTML,
                 )
                 path = await asyncio.to_thread(download_torrent, torrent_url, folder, torrent_progress)
             elif is_torrent_url(url):
-                await status.edit_text(
+                await safe_edit_text(status, 
                     "🧲 <b>Conectando al torrent</b>\n━━━━━━━━━━━━━━━━━━\n🌐 Buscando fuentes…",
                     parse_mode=ParseMode.HTML,
                 )
@@ -1055,7 +1058,7 @@ async def link_handler(client, message):
 
             if path.suffix.lower() in {".zip", ".rar"}:
                 extract_dir = Path(folder) / "extracted"
-                await status.edit_text(
+                await safe_edit_text(status, 
                     f"✅ <b>Descarga completada</b>\n📦 <code>{html.escape(path.name)}</code>\n\n🗂 Extrayendo archivos…",
                     parse_mode=ParseMode.HTML,
                 )
@@ -1063,13 +1066,13 @@ async def link_handler(client, message):
                 files = await asyncio.to_thread(
                     extract_archives_recursively, files, Path(folder) / "nested_archives"
                 )
-                await status.edit_text(
+                await safe_edit_text(status, 
                     f"✅ <b>Extracción completada</b>\n📁 {len(files)} archivo(s)\n\n📤 Preparando envío a Telegram…",
                     parse_mode=ParseMode.HTML,
                 )
             else:
                 files = [path]
-                await status.edit_text(
+                await safe_edit_text(status, 
                     f"✅ <b>Descarga completada</b>\n🎬 <code>{html.escape(path.name)}</code>\n"
                     f"💾 <b>Tamaño:</b> {path.stat().st_size / 1024 / 1024:.1f} MB\n\n"
                     "📤 <b>Enviando a Telegram…</b>",
@@ -1149,7 +1152,7 @@ async def link_handler(client, message):
                                 f"📤 <b>Enviado:</b> {human_size(current)} / {human_size(total)}"
                             )
                             try:
-                                await status.edit_text(text_out, parse_mode=ParseMode.HTML)
+                                await safe_edit_text(status, text_out, parse_mode=ParseMode.HTML)
                             except Exception:
                                 log.debug("No se pudo actualizar el progreso de subida", exc_info=True)
                             upload_state["dirty"] = False
@@ -1197,9 +1200,8 @@ async def link_handler(client, message):
     except Exception as exc:
         log.exception("Falló la descarga o el envío")
         detail = str(exc)
-        if isinstance(exc, RPCError):
-            detail = "Telegram rechazó el archivo o no pudo completar la subida."
-        await status.edit_text(f"No se pudo completar la operación: {detail[:700]}")
+        if isinstance(exc, RPCError):            detail = "Telegram rechazó el archivo o no pudo completar la subida."
+        await safe_edit_text(status, f"No se pudo completar la operación: {detail[:700]}")
 
 
 
@@ -1248,7 +1250,7 @@ async def archive_message_handler(client, message):
                         current = download_state["current"]
                         total = download_state["total"]
                         percent = min(100.0, current * 100.0 / total) if total else 0.0
-                        await status.edit_text(
+                        await safe_edit_text(status, 
                             "⬇️ <b>Descargando vídeo desde Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
                             f"📊 <b>Progreso:</b> {percent:.1f}%\n"
                             f"📥 <b>Descargado:</b> {current / 1024 / 1024:.1f} / {total / 1024 / 1024:.1f} MB",
@@ -1270,7 +1272,7 @@ async def archive_message_handler(client, message):
                             "duration": float(duration or 0),
                         })
 
-                    await status.edit_text(
+                    await safe_edit_text(status, 
                         "🎞 <b>Convirtiendo vídeo a MP4</b>\n━━━━━━━━━━━━━━━━━━\n📊 Progreso: 0.0%",
                         parse_mode=ParseMode.HTML,
                     )
@@ -1287,7 +1289,7 @@ async def archive_message_handler(client, message):
                             state = convert_state
                             elapsed = int(state["elapsed"])
                             duration = int(state["duration"])
-                            await status.edit_text(
+                            await safe_edit_text(status, 
                                 "🎞 <b>Convirtiendo vídeo a MP4</b>\n━━━━━━━━━━━━━━━━━━\n"
                                 f"📊 <b>Progreso:</b> {state['percent']:.1f}%\n"
                                 f"⏱ <b>Tiempo:</b> {elapsed // 60:02d}:{elapsed % 60:02d}"
@@ -1312,15 +1314,15 @@ async def archive_message_handler(client, message):
                     send_options["height"] = metadata["height"]
                 if metadata["thumb"]:
                     send_options["thumb"] = metadata["thumb"]
-                await status.edit_text("📤 <b>Enviando como vídeo a Telegram…</b>", parse_mode=ParseMode.HTML)
+                await safe_edit_text(status, "📤 <b>Enviando como vídeo a Telegram…</b>", parse_mode=ParseMode.HTML)
                 await asyncio.wait_for(
                     client.send_video(message.chat.id, str(video_path), **send_options),
                     timeout=3600,
                 )
-            await status.edit_text("✅ <b>Listo.</b> El documento se envió como vídeo.", parse_mode=ParseMode.HTML)
+            await safe_edit_text(status, "✅ <b>Listo.</b> El documento se envió como vídeo.", parse_mode=ParseMode.HTML)
         except Exception as exc:
             log.exception("Falló la conversión o el envío de un vídeo recibido como documento")
-            await status.edit_text(
+            await safe_edit_text(status, 
                 f"❌ No se pudo convertir/enviar como vídeo: {html.escape(str(exc)[:500])}",
                 parse_mode=ParseMode.HTML,
             )
@@ -1345,7 +1347,7 @@ async def archive_message_handler(client, message):
             )
             if not downloaded or not archive_path.is_file():
                 raise RuntimeError("Telegram no entregó el archivo completo.")
-            await status.edit_text(
+            await safe_edit_text(status, 
                 "🗂 <b>Extrayendo archivo</b>\n━━━━━━━━━━━━━━━━━━\n"
                 f"📦 <code>{html.escape(filename)}</code>",
                 parse_mode=ParseMode.HTML,
@@ -1359,7 +1361,7 @@ async def archive_message_handler(client, message):
             )
             if not extracted:
                 raise RuntimeError("El comprimido no contiene archivos para devolver.")
-            await status.edit_text(
+            await safe_edit_text(status, 
                 f"✅ <b>Extracción completada</b>\n📁 {len(extracted)} archivo(s)\n"
                 "📤 Enviando los archivos…",
                 parse_mode=ParseMode.HTML,
@@ -1376,10 +1378,10 @@ async def archive_message_handler(client, message):
                         client.send_document(message.chat.id, str(item), caption=caption),
                         timeout=3600,
                     )
-        await status.edit_text("✅ <b>Listo.</b> Archivos extraídos y enviados.", parse_mode=ParseMode.HTML)
+        await safe_edit_text(status, "✅ <b>Listo.</b> Archivos extraídos y enviados.", parse_mode=ParseMode.HTML)
     except Exception as exc:
         log.exception("Falló la extracción de un archivo enviado por Telegram")
-        await status.edit_text(f"❌ No se pudo extraer el archivo: {html.escape(str(exc)[:600])}", parse_mode=ParseMode.HTML)
+        await safe_edit_text(status, f"❌ No se pudo extraer el archivo: {html.escape(str(exc)[:600])}", parse_mode=ParseMode.HTML)
 
 
 async def keep_service_awake():
@@ -1396,7 +1398,6 @@ async def keep_service_awake():
             except Exception:
                 log.exception("Keep-alive request failed")
             await asyncio.sleep(interval)
-
 
 async def health(request):
     return web.Response(text="Bot Download Pyrogram activo")
