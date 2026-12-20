@@ -1071,13 +1071,15 @@ async def link_handler(client, message):
                 size = file_path.stat().st_size
                 caption = message.caption or None if index == 0 else None
                 if file_path.suffix.lower() in VIDEO_EXTENSIONS:
+                    # Match Universalbot: include the video's filename/title as its caption.
+                    video_caption = html.escape(message.caption or file_path.stem)
                     if size > MAX_TELEGRAM_VIDEO_BYTES:
                         raise RuntimeError(f"El vídeo {file_path.name} supera el límite de subida de Telegram (aprox. 2 GB por archivo).")
                     video_metadata = await asyncio.to_thread(
                         get_video_metadata_and_thumbnail, file_path, folder
                     )
                     send_options = {
-                        "caption": caption,
+                        "caption": video_caption,
                         "supports_streaming": True,
                         "progress": upload_progress,
                         "progress_args": (file_path.name, index + 1, len(files)),
