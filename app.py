@@ -347,8 +347,7 @@ def download_mega_url(url, folder):
                 return paths[0]
 
             archive_path = Path(folder) / "mega_folder_download.zip"
-            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:
-                for path in paths:
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:                for path in paths:
                     archive.write(path, arcname=path.relative_to(folder))
             return archive_path
 
@@ -697,8 +696,7 @@ def extract_archive(archive_path, destination):
                 if total > MAX_DOWNLOAD_BYTES:
                     raise RuntimeError("El contenido extraído supera el límite configurado.")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                written = 0
-                with archive.open(info, "r") as source, target.open("wb") as output:
+                written = 0                with archive.open(info, "r") as source, target.open("wb") as output:
                     while True:
                         chunk = source.read(1024 * 1024)
                         if not chunk:
@@ -796,6 +794,12 @@ async def start_handler(client, message):
     config = load_welcome_config()
     welcome_text = (config.get("text") or
                     "¡Hola! Bienvenido/a. Envíame un enlace público para descargarlo.")
+    user = message.from_user
+    if user:
+        # {username} is replaced in custom/default welcome text. If the
+        # Telegram account has no public username, use the profile name.
+        username = f"@{user.username}" if user.username else (user.first_name or "usuario")
+        welcome_text = welcome_text.replace("{username}", username)
     media_id = config.get("file_id")
     media_type = config.get("type")
     if media_id and media_type == "photo":
@@ -997,8 +1001,7 @@ async def link_handler(client, message):
                 # Keep callbacks synchronous and data-only: never schedule
                 # Pyrogram coroutines from this worker thread.
                 upload_state.update({
-                    "last_progress": time.monotonic(),
-                    "current": current,
+                    "last_progress": time.monotonic(),                    "current": current,
                     "total": total,
                     "filename": filename,
                     "file_index": file_index,
