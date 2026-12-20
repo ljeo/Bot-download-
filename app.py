@@ -15,7 +15,7 @@ import time
 from email.message import Message
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from ipaddress import ip_address
 
 import requests
@@ -363,6 +363,33 @@ def download_mega_url(url, folder):
 
 
 
+TORRENT_FALLBACK_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker1.bt.moack.co.kr:80/announce",
+    "udp://tracker.bt4g.com:2095/announce",
+    "udp://opentracker.io:6969/announce",
+)
+
+
+def add_fallback_trackers_to_magnet(url):
+    """Add public tracker fallbacks without removing trackers supplied by the user."""
+    if not url.lower().startswith("magnet:?"):
+        return url
+    existing = {
+        tracker
+        for tracker in parse_qs(urlparse(url).query).get("tr", [])
+    }
+    additions = [
+        f"&tr={quote(tracker, safe='')}"
+        for tracker in TORRENT_FALLBACK_TRACKERS
+        if tracker not in existing
+    ]
+    return url + "".join(additions)
+
+
 def is_torrent_url(url):
     return url.lower().startswith("magnet:?") or (
         url.lower().startswith(("http://", "https://"))
@@ -372,7 +399,7 @@ def is_torrent_url(url):
 
 def download_torrent(url, folder, progress_callback=None):
     from torrentp import TorrentDownloader
-    source = url
+    source = add_fallback_trackers_to_magnet(url)
     if url.lower().startswith(("http://", "https://")):
         validate_public_url(url)
         with requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True,
@@ -424,6 +451,21 @@ def download_torrent(url, folder, progress_callback=None):
             if wanted > MAX_DOWNLOAD_BYTES:
                 raise RuntimeError(f"El torrent supera el límite de {MAX_FILE_SIZE_MB} MB.")
 
+            # Add backup trackers to .torrent files too. Magnet links already
+            # received these fallbacks before metadata lookup.
+            try:
+                import libtorrent as lt
+
+                for tier, tracker_url in enumerate(TORRENT_FALLBACK_TRACKERS, start=1):
+                    try:
+                        torrent_handle.add_tracker(lt.announce_entry(tracker_url))
+                    except Exception:
+                        log.debug("Could not add fallback tracker %s", tracker_url, exc_info=True)
+                torrent_handle.force_reannounce()
+                log.info("Torrent fallback trackers configured: %s", len(TORRENT_FALLBACK_TRACKERS))
+            except Exception:
+                log.warning("Could not configure fallback trackers; continuing with the torrent's own trackers", exc_info=True)
+
             log.info(
                 "Torrent metadata ready: size=%s bytes, peers=%s",
                 wanted,
@@ -438,6 +480,7 @@ def download_torrent(url, folder, progress_callback=None):
             last_progress_at = download_started
             last_log_at = 0
             last_done = -1
+            last_reannounce_at = download_started
 
             while True:
                 now = time.monotonic()
@@ -481,10 +524,25 @@ def download_torrent(url, folder, progress_callback=None):
                     break
                 if now - download_started > 3600:
                     raise RuntimeError("El torrent superó el límite de espera de 60 minutos.")
-                if now - last_progress_at > 240:
+
+                # Trackers can go stale or return too few peers. Re-announce
+                # periodically while stalled so libtorrent can discover new sources.
+                if (now - last_reannounce_at >= 90 and
+                        (peers == 0 or now - last_progress_at >= 60)):
+                    try:
+                        torrent_handle.force_reannounce()
+                        log.info(
+                            "Torrent stalled; forced tracker reannounce (peers=%s, downloaded=%s/%s)",
+                            peers, done, wanted,
+                        )
+                    except Exception:
+                        log.debug("Torrent tracker reannounce failed", exc_info=True)
+                    last_reannounce_at = now
+
+                if now - last_progress_at > 600:
                     if peers == 0:
-                        raise RuntimeError("No se encontraron peers activos durante 4 minutos. El torrent puede no tener fuentes disponibles o Render no logra conectarse a ellas.")
-                    raise RuntimeError("Hay peers conectados, pero no llegan datos desde hace 4 minutos. Prueba con otro magnet o un torrent con más fuentes.")
+                        raise RuntimeError("No se encontraron fuentes activas durante 10 minutos, incluso después de reintentar los trackers. El torrent puede no tener seeders disponibles o la red de Render no logra conectarse.")
+                    raise RuntimeError("Los peers no han enviado datos durante 10 minutos, incluso después de reintentar los trackers. Prueba con otro magnet o un torrent con más fuentes.")
 
                 await asyncio.sleep(5)
 
