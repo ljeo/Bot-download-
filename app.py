@@ -441,6 +441,24 @@ def download_torrent(url, folder, progress_callback=None):
 
             while True:
                 now = time.monotonic()
+
+                # TorrentP may invalidate libtorrent's handle as its worker exits.
+                # Check the task BEFORE touching the handle; verify completion
+                # from the files on disk once TorrentP has stopped.
+                if task.done():
+                    await task
+                    disk_bytes = sum(
+                        p.stat().st_size for p in Path(folder).rglob("*")
+                        if p.is_file() and p.suffix.lower() != ".torrent"
+                    )
+                    if disk_bytes < wanted:
+                        raise RuntimeError(
+                            f"El motor torrent se detuvo antes de completar los datos "
+                            f"({disk_bytes}/{wanted} bytes; "
+                            f"{disk_bytes * 100.0 / wanted:.1f}%)."
+                        )
+                    break
+
                 current = torrent_handle.status()
                 done = int(getattr(current, "total_wanted_done", 0) or 0)
                 peers = int(getattr(current, "num_peers", 0) or 0)
@@ -459,16 +477,8 @@ def download_torrent(url, folder, progress_callback=None):
                     )
                     last_log_at = now
 
-                # TorrentP's task can finish before all wanted bytes are on disk.
-                # Never treat task completion as download completion by itself.
                 if done >= wanted:
                     break
-                if task.done():
-                    await task
-                    raise RuntimeError(
-                        f"El motor torrent terminó antes de completar el archivo "
-                        f"({done}/{wanted} bytes; {done * 100.0 / wanted:.1f}%)."
-                    )
                 if now - download_started > 3600:
                     raise RuntimeError("El torrent superó el límite de espera de 60 minutos.")
                 if now - last_progress_at > 240:
@@ -478,11 +488,15 @@ def download_torrent(url, folder, progress_callback=None):
 
                 await asyncio.sleep(5)
 
-            await task
+            if not task.done():
+                await task
             report_progress("complete", wanted, wanted, 0, 0)
         finally:
             if downloader._session:
-                downloader.stop_download()
+                try:
+                    downloader.stop_download()
+                except Exception:
+                    log.debug("TorrentP cleanup: session already stopped", exc_info=True)
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
