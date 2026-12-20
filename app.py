@@ -143,38 +143,83 @@ def _convert_video_to_mp4(video_path, folder, progress_callback=None):
     try:
         probe = subprocess.run(
             [
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1", str(video_path),
+                "ffprobe", "-v", "error", "-show_entries",
+                "format=duration:stream=codec_type,codec_name",
+                "-of", "json", str(video_path),
             ],
             capture_output=True, text=True, timeout=30, check=True,
         )
-        duration = max(0.0, float((probe.stdout or "0").strip() or 0))
+        probe_data = json.loads(probe.stdout or "{}")
+        duration = max(
+            0.0, float((probe_data.get("format") or {}).get("duration") or 0)
+        )
+        streams = probe_data.get("streams") or []
+        video_codec = next(
+            (stream.get("codec_name") for stream in streams
+             if stream.get("codec_type") == "video"), None
+        )
+        audio_codecs = [
+            stream.get("codec_name") for stream in streams
+            if stream.get("codec_type") == "audio"
+        ]
+        # Avoid a costly re-encode when streams are already MP4-compatible.
+        can_remux = video_codec == "h264" and all(
+            codec == "aac" for codec in audio_codecs
+        )
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-i", str(video_path),
             "-map", "0:v:0", "-map", "0:a?",
-            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23",
-            "-c:a", "aac", "-b:a", "128k",
+        ]
+        if can_remux:
+            command.extend(["-c:v", "copy", "-c:a", "copy"])
+        else:
+            command.extend([
+                "-c:v", "libx264", "-threads", "1", "-filter_threads", "1",
+                "-filter_complex_threads", "1", "-preset", "ultrafast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k",
+            ])
+        command.extend([
             "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
             str(output_path),
-        ]
+        ])
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1,
         )
         last_report = 0.0
-        for line in process.stdout:
-            if line.startswith("out_time_ms=") and progress_callback:
-                try:
-                    elapsed = int(line.split("=", 1)[1].strip()) / 1_000_000
-                    now = time.monotonic()
-                    if now - last_report >= 2:
-                        percent = min(99.9, elapsed * 100.0 / duration) if duration else 0.0
-                        progress_callback(percent, elapsed, duration)
-                        last_report = now
-                except (ValueError, TypeError):
-                    pass
-        return_code = process.wait(timeout=1800)
+
+        def read_ffmpeg_progress():
+            nonlocal last_report
+            try:
+                for line in process.stdout:
+                    if line.startswith("out_time_ms=") and progress_callback:
+                        try:
+                            elapsed = int(line.split("=", 1)[1].strip()) / 1_000_000
+                            now = time.monotonic()
+                            if now - last_report >= 2:
+                                percent = min(99.9, elapsed * 100.0 / duration) if duration else 0.0
+                                progress_callback(percent, elapsed, duration)
+                                last_report = now
+                        except (ValueError, TypeError):
+                            pass
+            except Exception:
+                log.debug("No se pudo leer el progreso de FFmpeg", exc_info=True)
+
+        progress_reader = threading.Thread(
+            target=read_ffmpeg_progress, name="ffmpeg-progress", daemon=True
+        )
+        progress_reader.start()
+        try:
+            return_code = process.wait(timeout=1800)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.wait()
+            progress_reader.join(timeout=5)
+            raise RuntimeError(
+                "FFmpeg superó el límite de 30 minutos de conversión."
+            ) from exc
+        progress_reader.join(timeout=10)
         if return_code != 0:
             raise RuntimeError(f"FFmpeg terminó con código {return_code}. El vídeo puede usar un códec no compatible.")
         if not output_path.is_file() or output_path.stat().st_size == 0:
@@ -193,14 +238,29 @@ def _convert_video_to_mp4(video_path, folder, progress_callback=None):
         raise
 
 
-def convert_video_to_mp4(video_path, folder, progress_callback=None):
+def convert_video_to_mp4(
+    video_path, folder, progress_callback=None, started_callback=None, job_id="unknown"
+):
     """Run one memory-intensive conversion at a time, shared with torrent work."""
-    log.info("Esperando turno de conversión FFmpeg")
+    log.info("Conversión %s: esperando turno de FFmpeg", job_id)
     with HEAVY_WORK_LOCK:
+        log.info("Conversión %s: turno adquirido; iniciando FFmpeg", job_id)
         log_cgroup_memory("antes de conversión FFmpeg")
-        result = _convert_video_to_mp4(video_path, folder, progress_callback)
-        log_cgroup_memory("después de conversión FFmpeg")
-        return result
+        if started_callback:
+            started_callback()
+        try:
+            result = _convert_video_to_mp4(video_path, folder, progress_callback)
+            log.info(
+                "Conversión %s completada: %s bytes",
+                job_id, result.stat().st_size,
+            )
+            return result
+        except Exception:
+            log.exception("Conversión %s fallida", job_id)
+            raise
+        finally:
+            log_cgroup_memory("después de conversión FFmpeg")
+            log.info("Conversión %s: turno FFmpeg liberado", job_id)
 
 
 def is_authorized(user_id):
@@ -397,8 +457,7 @@ def download_okru_url(url, folder, quality="best"):
                 raise RuntimeError(f"El vídeo supera el límite de {MAX_FILE_SIZE_MB} MB.")
             return result
     except RuntimeError:
-        raise
-    except Exception as exc:
+        raise    except Exception as exc:
         log.exception("Falló la extracción de OK.ru")
         raise RuntimeError("No se pudo descargar ese vídeo de OK.ru. Comprueba que sea público y que no requiera iniciar sesión o una región permitida.") from exc
 
@@ -797,8 +856,7 @@ def download_url(url, folder):
                 response.close()
                 with requests.get(
                     confirm_url, headers={"User-Agent": USER_AGENT}, stream=True,
-                    allow_redirects=True, timeout=(30, 90),
-                ) as confirmed:
+                    allow_redirects=True, timeout=(30, 90),                ) as confirmed:
                     confirmed.raise_for_status()
                     validate_public_url(confirmed.url)
                     return stream_to_file(confirmed, folder, fallback)
@@ -1198,7 +1256,6 @@ async def link_handler(client, message):
                                     if amount < 1024 or unit == "TB":
                                         return f"{amount:.1f} {unit}"
                                     amount /= 1024
-
                             text_out = (
                                 "📤 <b>Enviando a Telegram</b>\n━━━━━━━━━━━━━━━━━━\n"
                                 f"📁 <b>Archivo:</b> {file_index}/{file_count}\n"
@@ -1318,8 +1375,20 @@ async def archive_message_handler(client, message):
                     raise RuntimeError("Telegram no entregó el vídeo completo.")
                 video_path = original_path
                 if suffix != ".mp4":
-                    convert_state = {"percent": 0.0, "elapsed": 0.0, "duration": 0.0}
+                    convert_state = {
+                        "phase": "waiting", "percent": 0.0,
+                        "elapsed": 0.0, "duration": 0.0,
+                    }
                     last_convert_edit = [0.0]
+                    conversion_job_id = f"{message.chat.id}:{message.id}"
+                    conversion_started = time.monotonic()
+
+                    def conversion_started_callback():
+                        convert_state["phase"] = "converting"
+                        log.info(
+                            "Conversión %s: progreso de FFmpeg iniciado",
+                            conversion_job_id,
+                        )
 
                     last_memory_log = [0.0]
 
@@ -1339,24 +1408,36 @@ async def archive_message_handler(client, message):
                         parse_mode=ParseMode.HTML,
                     )
                     conversion_task = asyncio.create_task(asyncio.to_thread(
-                        convert_video_to_mp4, original_path, folder, conversion_progress
+                        convert_video_to_mp4,
+                        original_path,
+                        folder,
+                        conversion_progress,
+                        conversion_started_callback,
+                        conversion_job_id,
                     ))
-                    conversion_started = time.monotonic()
                     while not conversion_task.done():
                         await asyncio.sleep(2)
                         now = time.monotonic()
-                        if now - conversion_started > 1860:
-                            raise RuntimeError("La conversión superó el límite de 31 minutos.")
                         if now - last_convert_edit[0] >= 5:
                             state = convert_state
                             elapsed = int(state["elapsed"])
                             duration = int(state["duration"])
-                            await safe_edit_text(status, 
-                                "🎞 <b>Convirtiendo vídeo a MP4</b>\n━━━━━━━━━━━━━━━━━━\n"
-                                f"📊 <b>Progreso:</b> {state['percent']:.1f}%\n"
-                                f"⏱ <b>Tiempo:</b> {elapsed // 60:02d}:{elapsed % 60:02d}"
-                                + (f" / {duration // 60:02d}:{duration % 60:02d}" if duration else ""),
-                                parse_mode=ParseMode.HTML,
+                            if state["phase"] == "waiting":
+                                waited = int(now - conversion_started)
+                                status_text = (
+                                    "⏳ <b>Esperando turno de conversión</b>\n━━━━━━━━━━━━━━━━━━\n"
+                                    "El servidor está terminando otro trabajo pesado.\n"
+                                    f"⏱ <b>Tiempo en espera:</b> {waited // 60:02d}:{waited % 60:02d}"
+                                )
+                            else:
+                                status_text = (
+                                    "🎞 <b>Convirtiendo vídeo a MP4</b>\n━━━━━━━━━━━━━━━━━━\n"
+                                    f"📊 <b>Progreso:</b> {state['percent']:.1f}%\n"
+                                    f"⏱ <b>Tiempo:</b> {elapsed // 60:02d}:{elapsed % 60:02d}"
+                                    + (f" / {duration // 60:02d}:{duration % 60:02d}" if duration else "")
+                                )
+                            await safe_edit_text(
+                                status, status_text, parse_mode=ParseMode.HTML,
                             )
                             last_convert_edit[0] = now
                     video_path = await conversion_task
