@@ -39,6 +39,30 @@ async def safe_edit_text(message, text, *args, **kwargs):
     except MessageNotModified:
         return None
 
+def log_cgroup_memory(stage):
+    """Log container memory without changing download or conversion behavior."""
+    try:
+        current_path = Path("/sys/fs/cgroup/memory.current")
+        limit_path = Path("/sys/fs/cgroup/memory.max")
+        if current_path.is_file() and limit_path.is_file():
+            current = int(current_path.read_text().strip())
+            raw_limit = limit_path.read_text().strip()
+            limit = int(raw_limit) if raw_limit != "max" else 0
+        else:
+            current_path = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+            limit_path = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            if not current_path.is_file() or not limit_path.is_file():
+                return
+            current = int(current_path.read_text().strip())
+            limit = int(limit_path.read_text().strip())
+        limit_text = f"{limit / 1024 / 1024:.1f} MiB" if limit else "sin límite detectado"
+        log.info(
+            "Container memory at %s: %.1f MiB / %s",
+            stage, current / 1024 / 1024, limit_text,
+        )
+    except Exception:
+        log.debug("No se pudo leer el uso de memoria del contenedor", exc_info=True)
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -465,6 +489,7 @@ def download_torrent(url, folder, progress_callback=None):
         # Keep TorrentP's low-memory profile for Render's limited RAM, but
         # monitor metadata, peer availability and payload progress explicitly.
         downloader = TorrentDownloader(source, folder, low_memory=True, stop_after_download=True)
+        log_cgroup_memory("inicio del torrent")
         task = asyncio.create_task(downloader.start_download(download_speed=0, upload_speed=0))
         try:
             report_progress("metadata")
@@ -571,6 +596,7 @@ def download_torrent(url, folder, progress_callback=None):
                         done, wanted, peers, rate,
                     )
                     last_log_at = now
+                    log_cgroup_memory("torrent en ejecución")
 
                 if done >= wanted:
                     break
@@ -1025,7 +1051,7 @@ async def link_handler(client, message):
                         "━━━━━━━━━━━━━━━━━━\n⏳ La descarga continúa…"
                     )
                 future = asyncio.run_coroutine_threadsafe(
-                    status.edit_text(text_out, parse_mode=ParseMode.HTML), loop
+                    safe_edit_text(status, text_out, parse_mode=ParseMode.HTML), loop
                 )
                 def log_edit_result(done_future):
                     try:
@@ -1268,12 +1294,18 @@ async def archive_message_handler(client, message):
                     convert_state = {"percent": 0.0, "elapsed": 0.0, "duration": 0.0}
                     last_convert_edit = [0.0]
 
+                    last_memory_log = [0.0]
+
                     def conversion_progress(percent, elapsed, duration):
                         convert_state.update({
                             "percent": float(percent or 0),
                             "elapsed": float(elapsed or 0),
                             "duration": float(duration or 0),
                         })
+                        now = time.monotonic()
+                        if now - last_memory_log[0] >= 15:
+                            log_cgroup_memory("conversión de vídeo")
+                            last_memory_log[0] = now
 
                     await safe_edit_text(status, 
                         "🎞 <b>Convirtiendo vídeo a MP4</b>\n━━━━━━━━━━━━━━━━━━\n📊 Progreso: 0.0%",
